@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "fseventsd_watchdog",
+  "project_id": "d24a2183-7fd5-46c8-9f81-64bb27406f3d"
+}

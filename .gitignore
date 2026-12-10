@@ -1,0 +1,31 @@
+coverage/
+*.db
+.env
+.env.local
+.env.*.local
+!.env.example
+.DS_Store
+*.log
+
+# BEADS runtime
+.beads/beads.db
+.beads/daemon.lock
+.beads/daemon.pid
+.beads/daemon.log
+.beads/temp/
+
+# BEADS execution state (working files for context recovery)
+.beads/context/
+.beads/plans/
+
+# Rust
+/target/
+*.profraw
+*.profdata
+lcov.info
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
