@@ -1,7 +1,0 @@
-#!/bin/sh
-# Pre-push quality gate (enable with: git config core.hooksPath .githooks)
-set -e
-cmd=$(python3 -c 'import json;print(json.load(open(".coverage-thresholds.json"))["enforcement"]["command"])')
-echo "pre-push: cargo fmt --check"; cargo fmt --all --check
-echo "pre-push: cargo clippy";      cargo clippy --all-targets -- -D warnings
-echo "pre-push: $cmd";              $cmd

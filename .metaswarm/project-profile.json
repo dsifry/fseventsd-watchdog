@@ -1,0 +1,31 @@
+{
+  "metaswarm_version": "0.99.1",
+  "distribution": "plugin",
+  "installed_at": "2026-12-10T01:48:49Z",
+  "updated_at": "2026-12-10T01:48:49Z",
+  "detection": {
+    "language": "Rust",
+    "framework": null,
+    "test_runner": "cargo test",
+    "linter": "clippy",
+    "formatter": "rustfmt",
+    "package_manager": null,
+    "type_checker": null,
+    "ci": "GitHub Actions",
+    "git_hooks": ".beads/hooks (bd-managed, metaswarm gate prepended to pre-push)"
+  },
+  "choices": {
+    "coverage_threshold": 100,
+    "external_tools": true,
+    "visual_review": false,
+    "ci_pipeline": true,
+    "git_hooks": true
+  },
+  "commands": {
+    "test": "cargo test",
+    "coverage": "cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100",
+    "lint": "cargo clippy --all-targets -- -D warnings",
+    "typecheck": "cargo check --all-targets",
+    "format_check": "cargo fmt --all --check"
+  }
+}
