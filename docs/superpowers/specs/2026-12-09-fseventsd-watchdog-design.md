@@ -135,8 +135,9 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 
 - No arguments: run the daemon loop.
 - `--check`: one-shot, read-only. Prints the fseventsd PID, path check, age, footprint (or the error, e.g. EPERM when not root), and the result of a `--last 10m` warning search. Used by the installer after install and by the user for diagnosis. Never signals.
+- `--check --verbose`: the same one-shot check, showing its working: the raw `launchctl print` line it parsed, the path and start-time identity checks, the footprint in bytes and as a fraction of the threshold, the full `log show` command, output and duration, and whether a restart would be allowed now (cooldown remaining, minimum age). Still read-only. `--verbose` is accepted only together with `--check`.
 - `--version`.
-- Nothing else; no flags that change paths, thresholds or targets (AG4). Thresholds are constants.
+- Nothing else. The daemon has no verbose mode; its log already records every decision and an hourly status. No flags that change paths, thresholds or targets (AG4). Thresholds are constants.
 
 ### Install
 
@@ -166,19 +167,23 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 - C4. Trigger 1 polls the stored log instead of streaming it. — user: "1A" (to "how should the watchdog look for the warning line")
 - C5. Log file only now; a per-user notifier later as separate work. — user: "2C"
 - C7. One 15-minute cooldown shared by both triggers; warnings during it are deferred, not dropped; loud log line above 4 restarts in 2 hours. — user: "3A"
+- C8. No daemon verbose flag; `--check --verbose` for on-demand debugging. — user: "A" (to decision 4, verbose output)
 - C6. Root can read fseventsd's footprint with `proc_pid_rusage`. — user's sudo probe output (F3)
 
-### Unconfirmed (agent-proposed; the user has not confirmed each point)
+### Confirmed agent proposals
 
-- A1. Threshold 1 GiB, two consecutive readings, 60 s sampling. — brief "Proposed"; research found nothing against (healthy max estimated ~100 MB from Hixie's record figures).
-- A2. Poll interval 2 min with a 5 min window; startup search back to boot.
-- A3. Restart sequence SIGTERM → 10 s → SIGKILL → confirm new PID within 30 s. — brief "Proposed"
-- A4. Minimum age 60 s before any restart.
-- A5. `ProcessType = Interactive`.
-- A6. Install paths `/usr/local/libexec/fseventsd-watchdog`, `/Library/LaunchDaemons/local.fseventsd-watchdog.plist`, `/var/log/fseventsd-watchdog.log`; no rotation.
-- A7. `--check` mode; hourly status line.
-- A8. The warning line stays in the stored log for at least one poll window under heavy load (F4 says ~6 h on a light day).
-- A9. One logged-in user; the user is the only operator.
+- C-A1. Threshold 1 GiB, two consecutive readings, 60 s sampling. — brief "Proposed"; research found nothing against (healthy max estimated ~100 MB from Hixie's record figures). Confirmed by the user: "all approved" (2026-12-10).
+- C-A2. Poll interval 2 min with a 5 min window; startup search back to boot. Confirmed by the user: "all approved" (2026-12-10).
+- C-A3. Restart sequence SIGTERM → 10 s → SIGKILL → confirm new PID within 30 s. — brief "Proposed" Confirmed by the user: "all approved" (2026-12-10).
+- C-A4. Minimum age 60 s before any restart. Confirmed by the user: "all approved" (2026-12-10).
+- C-A5. `ProcessType = Interactive`. Confirmed by the user: "all approved" (2026-12-10).
+- C-A6. Install paths `/usr/local/libexec/fseventsd-watchdog`, `/Library/LaunchDaemons/local.fseventsd-watchdog.plist`, `/var/log/fseventsd-watchdog.log`; no rotation. Confirmed by the user: "all approved" (2026-12-10).
+- C-A7. `--check` mode; hourly status line. Confirmed by the user: "all approved" (2026-12-10).
+- C-A9. One logged-in user; the user is the only operator. Confirmed by the user: "all approved" (2026-12-10).
+
+### Unconfirmed
+
+- A8. (Fact, not a decision; cannot be confirmed by approval.) The warning line stays in the stored log for at least one poll window under heavy load. F4 says ~6 h on a light day. Mitigation if wrong: the size trigger is the backstop.
 
 ## Builder's calls (settled during the builder check)
 
