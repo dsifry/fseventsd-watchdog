@@ -42,7 +42,8 @@ how metaswarm handles a Rust project (TDD, 100% coverage gate, reviews).
 - Rust (stable), edition 2024. Runtime dependency: `libc` only. Dev-dependencies are allowed.
 - `libc` 0.2.x already declares everything needed for `target_os = "macos"`: `proc_pid_rusage`,
   `rusage_info_v4` (`ri_phys_footprint`, `ri_proc_start_abstime`), `RUSAGE_INFO_V4`, `proc_pidpath`,
-  `PROC_PIDPATHINFO_MAXSIZE`, `kill`. No hand-written `extern` blocks. (`proc_pid_rusage` takes
+  `PROC_PIDPATHINFO_MAXSIZE`, `proc_pidinfo`, `PROC_PIDTBSDINFO`, `proc_bsdinfo` (`pbi_start_tvsec`, `pbi_start_tvusec`), `kill`, `flock`, `sigaction` (verified in libc 0.2.191; all under `target_os = "macos"`). No hand-written `extern` blocks.
+- `unsafe` only in the OS-adapter layer, each block with a `// SAFETY:` comment (CLAUDE.md). (`proc_pid_rusage` takes
   `*mut rusage_info_t`, so a `&mut rusage_info_v4` needs a pointer cast.)
 - 100% lines, functions **and regions** under `cargo llvm-cov` (`.coverage-thresholds.json`). No coverage exclusions.
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` clean.
@@ -90,26 +91,30 @@ main ──► Watchdog<P: Procs, S: Signals, L: Launchd, G: LogSearch, C: Clock
 
 Traits (names are the builder's call; responsibilities are fixed):
 
-- **Launchd**: current fseventsd PID from `launchctl print system/com.apple.fseventsd` → `Ok(Some(pid))`, `Ok(None)` (not running), `Err` (unparseable / command failed).
-- **Procs**: for a PID, `footprint_bytes`, `start_time` (`ri_proc_start_abstime`), `exe_path` (`proc_pidpath`), `is_alive`.
+- **Launchd**: current fseventsd PID from `launchctl print system/com.apple.fseventsd` → `Ok(Some(pid))`, `Ok(None)` (not running), `Err` (unparseable / command failed / timed out). Also, for `--check`, the watchdog's own job state from `launchctl print system/local.fseventsd-watchdog` (loaded or not, pid, last exit status).
+- **Procs**: for a PID, one snapshot call returning `footprint_bytes` (`ri_phys_footprint`), `start` (wall-clock start, seconds + microseconds, from `proc_pidinfo` `PROC_PIDTBSDINFO` `pbi_start_tvsec`/`pbi_start_tvusec`), `exe_path` (`proc_pidpath`); plus `is_alive`. The same `start` value serves both identity and the comparison with log timestamps.
 - **Signals**: send SIGTERM / SIGKILL to a PID.
 - **LogSearch**: run `log show` for a window (`Last(Duration)` or `Boot`) and return the warning matches as `(pid, timestamp)`; also reports errors and timeouts.
-- **Clock**: now, sleep. Tests use a fake clock; no test sleeps for real except the adapter tests.
+- **Clock**: `monotonic_now` (cooldown, timeouts, tick scheduling, the 2-hour restart count), `wall_now` (UTC; process age, log windows), and `sleep`. The real sleep runs in slices of at most 250 ms and returns early when the stop flag (set by the SIGTERM handler) is set. Tests use a fake clock; no test sleeps for real except the adapter tests.
+
+**Child processes.** Every external command (`launchctl`, `log`) runs through one shared runner: absolute path, argv (never a shell), `env_clear()` plus a fixed minimal environment, stdout/stderr read concurrently with the wait (so a full pipe cannot stall it) and capped at 1 MiB each, a deadline after which the child is killed and reaped, and the stop flag checked while waiting. Deadlines: `launchctl print` 10 s; `log show` 60 s; boot search 120 s. A timeout is an error like any other: logged, retried next tick. Paths and deadlines come from one config struct with a `const` production value; tests construct their own (fake executables, short deadlines). Nothing in the environment or argv can reach that struct (AG4).
 
 ### Process identity
 
 A target is `(pid, start_time)`, never a bare PID. Before any signal, re-read: launchd PID == target
 pid, `exe_path` == F1 path, `start_time` == recorded start time. Any mismatch → log "not signalling"
-with the reason, take no action. This closes PID reuse and the launchctl-to-kill gap (AG2).
+with the reason, take no action. This closes PID reuse and the launchctl-to-kill gap (AG2), except for an accepted residual: macOS has no pidfd, so a microsecond window remains between the last check and `kill(2)`; exploiting it needs a root process's PID to be reused inside that window, which a non-root user cannot arrange.
 
 ### Trigger 1: warning
 
-- Every 2 minutes: `log show --style compact --last 5m --predicate 'processImagePath == "<F1 path>" AND eventMessage BEGINSWITH "event table has grown too large"'`. The 5-minute window over a 2-minute interval tolerates a late poll.
-- At startup: the same search with `--last boot`, so a warning logged while the watchdog was down is not missed.
-- A match counts only if its PID is the **current** fseventsd and its timestamp is not before that process's start (stale lines from an old process are logged and ignored).
+- Every 2 minutes: `log show --style compact --timezone UTC --start '<since>' --predicate 'processImagePath == "<F1 path>" AND eventMessage BEGINSWITH "event table has grown too large"'`, where `<since>` is the wall-clock time of the last **successful** search minus 1 minute of overlap, and never less than 5 minutes back. So a delayed poll, a timed-out search or a long sleep widens the next window instead of leaving a gap.
+- At startup, and after any failed boot search: the same search with `--last boot` (deadline 120 s), so a warning logged while the watchdog was down is not missed. Until a boot search succeeds, each poll retries it.
+- **Timestamps are UTC.** `--timezone UTC` is mandatory: without it `log show` prints local time with no offset, in the timezone in force when the entry was written (`man log`), and the comparison below would silently discard real warnings. The compact timestamp `YYYY-MM-DD HH:MM:SS.ffffff` is parsed as UTC (days-from-civil arithmetic; no crate needed).
+- **Parsing.** Only lines that fully match the compact record header (`<timestamp> <type> fseventsd[<pid>:<tid>] ...`) are records; the PID is taken from that header, never from message text. Other lines (the `Filtering the log data using ...` line, the column header, continuation lines) are ignored.
+- A match counts only if its PID is the **current** fseventsd and its timestamp is not before that process's start, compared at one-second precision (start truncated to the second) so a warning logged in the first second is accepted. Stale lines from an old process are logged and ignored.
 - Act once per target: remember the last target restarted for a warning.
 - Subject to the shared cooldown below. A warning that arrives during the cooldown is remembered (as its target) and acted on when the cooldown ends, if that target is still the current fseventsd; otherwise it is dropped with a log line.
-- `log show` gets a timeout (60 s; boot search 120 s). On timeout, kill the child, log, try again next poll.
+- `log show` timeouts and failures go through the shared runner (above); the next poll's window covers the gap.
 
 ### Trigger 2: size
 
@@ -122,21 +127,32 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 
 - **Shared cooldown**: no restart, from either trigger, within 15 minutes of the previous restart attempt (measured from when the previous SIGTERM was sent, successful or not). Worst case: 4 restarts an hour. If more than 4 restarts happen within any 2 hours, log a `WARN` line saying so (fseventsd is being restarted unusually often; look at the workload).
 - **Minimum age**: never signal an fseventsd younger than 60 s (well above launchd's 10 s minimum runtime; guards AG1).
-- **Restart sequence**: identity check → SIGTERM → poll every 250 ms up to 10 s for exit (alive check uses identity, not bare PID) → if still alive, identity check → SIGKILL → wait up to 5 s → poll launchctl up to 30 s for a **new** PID. Log the outcome: new PID and time to relaunch, or an error that fseventsd has not come back (the watchdog cannot start it: `kickstart -k` fails under SIP).
+- **Restart sequence**: identity check → SIGTERM → poll every 250 ms up to 10 s for exit (alive check uses identity, not bare PID) → if still alive, identity check → SIGKILL → wait up to 5 s → poll launchctl once a second, up to 30 s, for a **new** PID. Log the outcome: new PID and time to relaunch, or an error that fseventsd has not come back (the watchdog cannot start it: `kickstart -k` fails under SIP).
+- **Stopping.** SIGTERM sets a stop flag (the handler only stores to an atomic). The loop, sleeps and child waits check it and the daemon exits with status 0 within about a second. A restart sequence that has already sent SIGTERM to fseventsd runs to completion first (at most ~45 s), so the plist sets `ExitTimeOut` to 60 (launchd's default is "system-defined", `man launchd.plist`). A restart that has not yet sent SIGTERM is abandoned.
+- **Single instance.** The daemon takes an exclusive `flock` on `/var/run/fseventsd-watchdog.lock` (root-owned) at start and exits with an error if another instance holds it, so a manual `sudo fseventsd-watchdog` cannot run a second loop with its own cooldown (AG1).
 - **Never exits on errors.** Every OS failure is logged and retried next tick. (launchd would restart it anyway, but a crash loop would hide the real error.)
 
 ### Logging
 
 - launchd opens `/var/log/fseventsd-watchdog.log` via `StandardOutPath` and `StandardErrorPath`.
-- One line per event: `2026-12-09T17:30:02Z INFO restart reason=warning pid=56148 ...` (UTC, RFC 3339, level, key=value). Exact keys are the builder's call.
+- One line per event: `2026-12-09T17:30:02Z INFO restart reason=warning pid=56148 ...` (UTC, RFC 3339, level, event, key=value; values containing spaces are double-quoted). Events come from a fixed vocabulary: `start`, `status`, `restart`, `restarted`, `skip`, `deferred`, `warn`, `error`, `stop`. A restart attempt logs `restart` when SIGTERM is sent; this line is also what `--check` reads to find the last restart. Other key names are the builder's call.
+- Error lines carry a one-line hint where one exists (e.g. EPERM → "the watchdog must run as root; reinstall with scripts/install.sh"; fseventsd missing → "launchd normally relaunches it within seconds; if this persists, reboot").
 - Start-up line (version, config), hourly status line (`pid`, `footprint_mib`, `age`), every decision to act or not act, every error.
 
 ### Command line
 
 - No arguments: run the daemon loop.
-- `--check`: one-shot, read-only. Prints the fseventsd PID, path check, age, footprint (or the error, e.g. EPERM when not root), and the result of a `--last 10m` warning search. Used by the installer after install and by the user for diagnosis. Never signals.
-- `--check --verbose`: the same one-shot check, showing its working: the raw `launchctl print` line it parsed, the path and start-time identity checks, the footprint in bytes and as a fraction of the threshold, the full `log show` command, output and duration, and whether a restart would be allowed now (cooldown remaining, minimum age). Still read-only. `--verbose` is accepted only together with `--check`.
-- `--version`.
+- `--check`: one-shot, read-only, never signals. Used by the installer after install and by the user for diagnosis. It runs every sub-check even when one fails, and prints one aligned line per sub-check, `name: value  [OK|FAIL]`, then a final `OK` or `PROBLEMS: <names>` line:
+  - **watchdog job**: `launchctl print system/local.fseventsd-watchdog` → loaded, running PID, last exit status. FAIL if not loaded or not running (e.g. install failed, or the Background Items entry was turned off; the hint says where to turn it back on).
+  - **watchdog log**: age of the newest line in `/var/log/fseventsd-watchdog.log`. FAIL if missing or older than 2 hours (the daemon writes an hourly status line).
+  - **fseventsd**: PID, path check, age.
+  - **footprint**: MiB, or the error (EPERM when not root: FAIL with hint "run with sudo").
+  - **warning**: result of a `--last 10m` search.
+  - **last restart**: time and reason of the newest `restart` line in the log, and the cooldown remaining derived from it, labelled "from log". `--check` holds no history of its own.
+- `--check --verbose`: the same report, with detail lines under each sub-check: the raw `launchctl print` lines parsed, the identity checks, the footprint in bytes and as a fraction of the threshold, the full `log show` command, output and duration, the minimum-age state, and the log line the last restart was read from. All times are printed in UTC and labelled as such.
+- Exit status for `--check`: 0 all sub-checks OK; 1 one or more FAIL; 2 usage error.
+- `--version`; `--help` (usage, exit 0).
+- Any other argument, or `--verbose` without `--check`: usage on stderr, exit 2, never enters the loop.
 - Nothing else. The daemon has no verbose mode; its log already records every decision and an hourly status. No flags that change paths, thresholds or targets (AG4). Thresholds are constants.
 
 ### Install
@@ -145,17 +161,22 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
   - `launchctl bootout system /Library/LaunchDaemons/local.fseventsd-watchdog.plist` if loaded (by path: it returns after the job is gone);
   - install the binary to a temp name in `/usr/local/libexec` (root:wheel 0755) and `mv` it into place (new inode: overwriting a signed binary in place can get it killed);
   - install the plist (root:wheel 0644) and `launchctl bootstrap system <plist>`;
-  - run `fseventsd-watchdog --check` as root and show the output.
-- `scripts/uninstall.sh`: bootout, remove binary and plist, leave the log.
-- Plist `local.fseventsd-watchdog`: `ProgramArguments` = absolute binary path only; `RunAtLoad`; `KeepAlive` true; `ProcessType` **Interactive** (F7, AG3); `StandardOutPath`/`StandardErrorPath` the log file. No `Nice`, no `LowPriorityIO`. (Same label as Hixie's script, deliberately: the two must not run together.)
+  - run `fseventsd-watchdog --check` as root and show the output; if it exits non-zero, install.sh says so and exits non-zero, leaving the daemon installed.
+- install.sh uses `set -euo pipefail`, stops before any `sudo` if the build fails, echoes each step, refuses to install if `/usr/local/libexec` or `/Library/LaunchDaemons` (or a parent) is writable by anyone but root, and ends with a summary (binary path, log path, how to run `--check`, how to uninstall). If `bootstrap` fails after `bootout`, it says plainly that the watchdog is not running.
+- `scripts/uninstall.sh`: idempotent; bootout if loaded, remove binary, plist and lock file, leave the log and print its path.
+- Plist `local.fseventsd-watchdog`: `ProgramArguments` = absolute binary path only; `RunAtLoad`; `KeepAlive` true; `ProcessType` **Interactive** (F7, AG3); `StandardOutPath`/`StandardErrorPath` the log file; `ExitTimeOut` 60. No `Nice`, no `LowPriorityIO`. (Same label as Hixie's script, deliberately: the two must not run together.)
 - Expect a one-time "Background Items Added" notice from an unknown developer; turning that item off in System Settings → General → Login Items & Extensions stops the watchdog. The README says so.
 
 ### Testing
 
 - Decision logic (`Watchdog`) tested with fakes for all five traits: every branch of both triggers, identity mismatches, minimum age, rate limit, counter reset, stale warnings, timeouts, relaunch success and failure, missing fseventsd, launchctl parse errors.
 - Adapters tested against harmless real targets, as Hixie's tests do: rusage/path/start time on the test's own PID and a spawned `/bin/sleep`; signals on a spawned `sleep`; `launchctl` and `log` parsing via fake executables whose path is injected by the test (production passes the constants); the real `launchctl print system/com.apple.fseventsd` and a real `log show` once each, read-only.
-- `main`/`--check` covered by an integration test that runs the built binary with `--check` as a normal user (expects the EPERM path) and `--version`.
-- No test sends a signal to anything but a process the test spawned.
+- Timestamp tests: compact UTC timestamps parse correctly; a warning 1 s after process start is accepted, 1 s before is stale; the `<since>` window widens after a failed or late search. A line with the F1 path but the wrong PID is ignored.
+- Child-runner tests with fake executables: normal output, non-zero exit, a fake that sleeps past a short test deadline (killed and reaped), a fake that writes more than the cap, a missing executable, and the stop flag interrupting a wait.
+- `--check` report rendering is driven through the traits, so the root-only success output and every FAIL line are covered with fakes; exit codes 0, 1 and 2 are asserted.
+- `main` stays a thin shim over `run(args, adapters) -> exit code`. Built-binary integration tests cover `--version`, `--help`, usage errors (exit 2), `--check` as a normal user (EPERM path, exit 1), and the daemon loop started then stopped with SIGTERM (exit 0, within a second thanks to the sliced sleep).
+- Coverage patterns for 100% regions: no conversions that cannot fail in practice (compare path bytes rather than `from_utf8`); each `?` path gets a test that reaches it; no coverage exclusions.
+- Safety: integration tests that run the real daemon loop or `--check` refuse to run when `euid == 0` (they fail with a message), so a test can never signal the real fseventsd. No test sends a signal to anything but a process the test spawned.
 
 ## Assumptions
 
@@ -187,15 +208,19 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 
 ## Builder's calls (settled during the builder check)
 
-- `ri_proc_start_abstime` is Mach ticks (pauses during sleep): use it only for identity; take the wall-clock start time (e.g. `proc_pidinfo` `PROC_PIDTBSDINFO` start seconds) for comparing against log timestamps.
-- The daemon loop exits cleanly (status 0) on SIGTERM via a libc signal handler setting a flag, so `main`'s loop is coverable by an integration test without extra flags.
+- Start time comes from `proc_pidinfo` `PROC_PIDTBSDINFO` (wall clock, seconds + microseconds) for both identity and log comparison; `ri_proc_start_abstime` (Mach ticks, pauses during sleep) is not used.
+- The daemon loop exits cleanly (status 0) on SIGTERM (see Stopping), so `main`'s loop is coverable by an integration test without extra flags.
 - Tests that touch the real `launchctl`/`log` must pass on GitHub's `macos-latest` runner (a different machine): assert on shape, not on values from this Mac.
-- Rate-limit and restart history are kept in memory only; a watchdog restart resets them.
+- Rate-limit and restart history are kept in memory only; a watchdog restart resets them. (`--check` derives the last restart from the log file instead.)
 
 ## Left to the builder
 
 Module layout, trait and type names, error types, log key names, how fakes are built, the
 exact parsing code (within F5), and the work-unit split.
+
+## Revision history
+
+- Round 1 of the design review gate (2026-12-10): added `--timezone UTC` and header-anchored parsing; a shared child runner with deadlines for every command (launchctl 10 s); `--check` checks the watchdog's own job and log, reads the last restart from the log, and has exit codes 0/1/2; search window runs from the last successful search (still at least 5 minutes, refining C-A2); monotonic vs wall clock; interruptible sleep; single-instance lock; usage errors; installer hardening; test-safety guard. Remaining minor follow-ups are BEADS tasks under the epic.
 
 ## Follow-ups (not in this project)
 
