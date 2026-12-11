@@ -1,10 +1,17 @@
 //! Contract tests against the real macOS tools. Read-only: they never
 //! change or signal anything on the system.
 
+use fseventsd_watchdog::config::Config;
 use fseventsd_watchdog::config::PRODUCTION;
 use fseventsd_watchdog::os::launchd::RealLaunchd;
-use fseventsd_watchdog::traits::Launchd;
+use fseventsd_watchdog::os::logsearch::{RealLogSearch, is_record_header, poll_since};
+use fseventsd_watchdog::runner;
+use fseventsd_watchdog::traits::{Launchd, LogSearch, Window};
+use fseventsd_watchdog::types::UtcMicros;
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
 fn launchctl_fseventsd_has_pid_and_path() {
@@ -19,4 +26,123 @@ fn launchctl_fseventsd_has_pid_and_path() {
     assert!(job.loaded, "fseventsd job is loaded: {job:?}");
     assert!(job.pid.is_some(), "fseventsd is running: {job:?}");
     // Task 6 adds: the pid's executable path is PRODUCTION.fseventsd_path.
+}
+
+const LOG_TOOL: &str = "/usr/bin/log";
+const LOGGER_TOOL: &str = "/usr/bin/logger";
+
+/// The current wall clock as `UtcMicros`.
+fn wall_now() -> UtcMicros {
+    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    UtcMicros(i64::try_from(d.as_micros()).unwrap())
+}
+
+/// True if `tool` exists; otherwise says so on stderr (never on macOS).
+fn have(tool: &str) -> bool {
+    let present = Path::new(tool).exists();
+    if !present {
+        eprintln!("skipping: {tool} is missing");
+    }
+    present
+}
+
+#[test]
+fn real_predicate_runs() {
+    if !have(LOG_TOOL) {
+        return;
+    }
+    let result = RealLogSearch {
+        cfg: &PRODUCTION,
+        predicate: PRODUCTION.predicate,
+        image: PRODUCTION.fseventsd_image,
+    }
+    .search(
+        Window::Last(Duration::from_secs(120)),
+        PRODUCTION.log_deadline,
+        None,
+    )
+    .expect("the production predicate runs against the real log");
+    assert!(result.argv.contains(&"120s".to_owned()));
+}
+
+#[test]
+fn real_records_parse_or_are_known() {
+    if !have(LOG_TOOL) {
+        return;
+    }
+    // Wider cap than production: 30 s of log measured 4-8 MB here.
+    let cfg = Config {
+        output_cap: 64 << 20,
+        ..PRODUCTION
+    };
+    let out = runner::run(
+        LOG_TOOL,
+        &[
+            "show",
+            "--style",
+            "compact",
+            "--timezone",
+            "UTC",
+            "--last",
+            "10s",
+        ],
+        cfg.log_deadline,
+        cfg.output_cap,
+        None,
+    )
+    .expect("log show runs");
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    for line in out.stdout.lines() {
+        if is_record_header(line) || line.starts_with("Timestamp ") {
+            continue;
+        }
+        let starts_with_timestamp = line.len() >= 23
+            && line.is_char_boundary(23)
+            && fseventsd_watchdog::timefmt::parse_compact(&line[..23]).is_some();
+        assert!(
+            !starts_with_timestamp,
+            "timestamped line is not a record header: {line:?}"
+        );
+    }
+}
+
+#[test]
+fn logger_probe_round_trip() {
+    if !have(LOG_TOOL) || !have(LOGGER_TOOL) {
+        return;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let probe = format!("fswd-probe-{}-{nanos}", std::process::id());
+    let written = wall_now();
+    let status = Command::new(LOGGER_TOOL).arg(&probe).status().unwrap();
+    assert!(status.success());
+    let predicate = format!("process == \"logger\" AND eventMessage == \"{probe}\"");
+    let search = RealLogSearch {
+        cfg: &PRODUCTION,
+        predicate: &predicate,
+        image: "logger",
+    };
+    let one_hour = Duration::from_secs(3600);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = wall_now();
+        let since = poll_since(now, None, UtcMicros(now.0 - one_hour.as_micros() as i64));
+        let result = search
+            .search(Window::Since(since), PRODUCTION.log_deadline, None)
+            .expect("probe search runs");
+        if let Some(found) = result.matches.first() {
+            assert_eq!(result.matches.len(), 1, "one probe record: {result:?}");
+            let skew = (found.at.0 - written.0).abs();
+            assert!(skew < 5_000_000, "timestamp within 5 s of write: {skew} us");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "probe never appeared: {result:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }

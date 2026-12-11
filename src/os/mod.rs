@@ -3,6 +3,7 @@
 //! about its result live in safe code.
 
 pub mod launchd;
+pub mod logsearch;
 
 /// Sends `sig` to every process in group `pgid`.
 ///
