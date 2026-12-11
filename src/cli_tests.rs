@@ -1,0 +1,279 @@
+//! Unit tests for argument parsing and `run`.
+//!
+//! Tests that run the daemon or `--check` use real adapters, so each
+//! asserts first that it is not running as root: as a normal user the
+//! watchdog can never read fseventsd's start time, so it can never get
+//! a target and can never signal anything.
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::config::PRODUCTION;
+use crate::os::lock::{LockOutcome, acquire_lock};
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn assert_not_root() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    assert_ne!(euid, 0, "these tests must never run as root");
+}
+
+fn uid() -> u32 {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+/// A unique temp directory for one test.
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("fsw-cli-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// A `&'static str` for a path (tests leak a few bytes; `Config` needs it).
+fn leak(path: PathBuf) -> &'static str {
+    Box::leak(
+        path.to_str()
+            .expect("utf-8 path")
+            .to_owned()
+            .into_boxed_str(),
+    )
+}
+
+/// A config with temp lock and log paths and the production commands.
+fn test_config(dir: &std::path::Path) -> Config {
+    Config {
+        lock_path: leak(dir.join("lock")),
+        lock_owner_uid: uid(),
+        log_file: leak(dir.join("watchdog.log")),
+        ..PRODUCTION
+    }
+}
+
+/// A writer a test can read while another thread writes to it.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Vec<u8>>>);
+
+impl Shared {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).expect("utf-8")
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs `cli::run` once, with the stop flag as given, collecting output.
+fn run_once(cfg: &Config, list: &[&str], stopped: bool) -> (i32, String, String) {
+    let stop = AtomicBool::new(stopped);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(cfg, &args(list), &stop, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[test]
+fn parse_args_table() {
+    assert_eq!(parse_args(&args(&[])), Ok(Mode::Daemon));
+    assert_eq!(
+        parse_args(&args(&["--check"])),
+        Ok(Mode::Check { verbose: false })
+    );
+    assert_eq!(
+        parse_args(&args(&["--check", "--verbose"])),
+        Ok(Mode::Check { verbose: true })
+    );
+    assert_eq!(
+        parse_args(&args(&["--verbose", "--check"])),
+        Ok(Mode::Check { verbose: true })
+    );
+    assert_eq!(parse_args(&args(&["--version"])), Ok(Mode::Version));
+    assert_eq!(parse_args(&args(&["--help"])), Ok(Mode::Help));
+    for bad in [
+        &["--verbose"][..],
+        &["-x"],
+        &["--check", "--check"],
+        &["--version", "--help"],
+        &["extra"],
+    ] {
+        let err = parse_args(&args(bad)).expect_err("must be a usage error");
+        assert!(err.starts_with("usage:"), "{err}");
+        assert!(err.contains("--check"), "{err}");
+    }
+}
+
+#[test]
+fn run_version_help_usage() {
+    let cfg = test_config(&temp_dir("misc"));
+
+    let (code, out, err) = run_once(&cfg, &["--version"], false);
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (
+            0,
+            concat!("fseventsd-watchdog ", env!("CARGO_PKG_VERSION"), "\n"),
+            ""
+        )
+    );
+
+    let (code, out, err) = run_once(&cfg, &["--help"], false);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("usage:"), "{out}");
+    assert_eq!(err, "");
+
+    let (code, out, err) = run_once(&cfg, &["--bogus"], false);
+    assert_eq!(code, 2);
+    assert_eq!(out, "");
+    assert!(err.starts_with("usage:"), "{err}");
+}
+
+#[test]
+fn daemon_contended_exits_1_with_hint() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("contended"));
+    let held = acquire_lock(cfg.lock_path, uid());
+    assert!(matches!(held, LockOutcome::Held(_)), "{held:?}");
+
+    let (code, out, _) = run_once(&cfg, &[], false);
+
+    assert_eq!(code, 1);
+    assert!(out.contains(" ERROR error "), "{out}");
+    assert!(
+        out.contains("the installed watchdog is already running; use --check to inspect it"),
+        "{out}"
+    );
+    assert!(!out.contains(" start "), "no loop may run: {out}");
+}
+
+#[test]
+fn daemon_held_runs_and_stops() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("held"));
+
+    let (code, out, _) = run_once(&cfg, &[], true);
+
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].contains(" INFO start "), "{out}");
+    assert!(lines[1].ends_with(" INFO stop"), "{out}");
+}
+
+#[test]
+fn daemon_unlocked_continues() {
+    assert_not_root();
+    let dir = temp_dir("unlocked");
+    let cfg = test_config(&dir);
+    // A lock file that is not mode 0600 is "not ours": run without it.
+    std::fs::write(cfg.lock_path, "").unwrap();
+    std::fs::set_permissions(
+        cfg.lock_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+
+    let (code, out, _) = run_once(&cfg, &[], true);
+
+    assert_eq!(code, 0);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert!(lines[0].contains(" ERROR error "), "{out}");
+    assert!(
+        lines[0].contains("without the single-instance lock"),
+        "{out}"
+    );
+    assert!(lines[1].contains(" INFO start "), "{out}");
+    assert!(lines[2].ends_with(" INFO stop"), "{out}");
+}
+
+#[test]
+fn daemon_holds_lock_while_running() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("holds"));
+    let stop = AtomicBool::new(false);
+    let out = Shared::default();
+
+    let code = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let mut out = out.clone();
+            run(&cfg, &args(&[]), &stop, &mut out, &mut Vec::new())
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.text().contains(" start ") {
+            assert!(Instant::now() < deadline, "no start line: {}", out.text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let while_running = acquire_lock(cfg.lock_path, uid());
+        stop.store(true, Ordering::SeqCst);
+        let code = handle.join().expect("run thread panicked");
+        assert!(
+            matches!(while_running, LockOutcome::Contended),
+            "lock must be held while running: {while_running:?}"
+        );
+        code
+    });
+
+    assert_eq!(code, 0);
+    // Another test's child can briefly inherit the descriptor between
+    // its fork and exec (the flock lives as long as any copy of the
+    // descriptor), so allow a moment for the release to show.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let after = loop {
+        let outcome = acquire_lock(cfg.lock_path, uid());
+        if matches!(outcome, LockOutcome::Held(_)) || Instant::now() >= deadline {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        matches!(after, LockOutcome::Held(_)),
+        "lock must be released after run: {after:?}"
+    );
+}
+
+#[test]
+fn check_reads_missing_log_file() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("nolog"));
+
+    let (code, out, err) = run_once(&cfg, &["--check"], false);
+
+    assert_eq!(code, 1, "{out}");
+    assert_eq!(err, "");
+    assert!(out.contains("watchdog log: unreadable"), "{out}");
+    assert!(out.contains("PROBLEMS:"), "{out}");
+}
+
+#[test]
+fn check_reads_present_log_file() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("withlog"));
+    let now = crate::timefmt::format_rfc3339(crate::traits::Clock::wall(
+        &crate::os::clock::RealClock::new(),
+    ));
+    std::fs::write(cfg.log_file, format!("{now} INFO status pid=1\n")).unwrap();
+
+    let (_, out, _) = run_once(&cfg, &["--check", "--verbose"], false);
+
+    assert!(out.contains("watchdog log: newest line"), "{out}");
+    assert!(!out.contains("watchdog log: unreadable"), "{out}");
+}

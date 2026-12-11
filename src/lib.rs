@@ -1,6 +1,7 @@
 //! fseventsd-watchdog: restarts macOS `fseventsd` when it misbehaves.
 
 pub mod check;
+pub mod cli;
 pub mod config;
 pub mod logline;
 pub mod os;
