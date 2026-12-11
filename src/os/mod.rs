@@ -2,7 +2,9 @@
 //! each system call sits in a small branch-free shim, and all decisions
 //! about its result live in safe code.
 
+pub mod clock;
 pub mod launchd;
+pub mod lock;
 pub mod logsearch;
 pub mod procs;
 pub mod signals;
