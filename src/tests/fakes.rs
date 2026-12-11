@@ -5,7 +5,9 @@
 //! hands one clone to the code under test and keeps another to script
 //! what happens next and to inspect the calls afterwards.
 
-use crate::traits::{Clock, JobState, Launchd, Procs, Signals, Snapshot};
+use crate::traits::{
+    Clock, JobState, Launchd, LogSearch, Match, Procs, SearchResult, Signals, Snapshot, Window,
+};
 use crate::types::{OsError, Pid, Sig, UtcMicros};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,13 +42,26 @@ pub fn snapshot(footprint: u64, start: UtcMicros, uid: u32, exe_path: &str) -> S
     }
 }
 
+/// A scheduled stop: raise the flag once monotonic time reaches the point.
+type StopAt = (Duration, Rc<AtomicBool>);
+
 /// A fake clock: time moves only when something sleeps or a test
 /// advances it.
+///
+/// It can also be scripted to act when monotonic time reaches a point:
+/// raise a stop flag (`set_stop_at`) or jump the wall clock
+/// (`jump_wall_at`, the machine slept).
 #[derive(Debug, Clone)]
 pub struct FakeClock {
     monotonic: Rc<Cell<Duration>>,
     wall: Rc<Cell<UtcMicros>>,
     interruptible_sleeps: Rc<Cell<usize>>,
+    /// The length of each interruptible `sleep`, in order.
+    sleep_lengths: Rc<RefCell<Vec<Duration>>>,
+    /// Raise this flag once monotonic time reaches this point.
+    stop_at: Rc<RefCell<Option<StopAt>>>,
+    /// `(when monotonic reaches this, move the wall clock by this)`.
+    wall_jumps: Rc<RefCell<Vec<(Duration, Duration)>>>,
 }
 
 impl FakeClock {
@@ -56,13 +71,52 @@ impl FakeClock {
             monotonic: Rc::new(Cell::new(Duration::ZERO)),
             wall: Rc::new(Cell::new(wall)),
             interruptible_sleeps: Rc::new(Cell::new(0)),
+            sleep_lengths: Rc::new(RefCell::new(Vec::new())),
+            stop_at: Rc::new(RefCell::new(None)),
+            wall_jumps: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
-    /// Moves both the monotonic and the wall clock forward by `d`.
+    /// Moves both the monotonic and the wall clock forward by `d`, then
+    /// fires any scripted action whose time has come.
     pub fn advance(&self, d: Duration) {
         self.monotonic.set(self.monotonic.get() + d);
         self.advance_wall(d);
+        self.fire_due();
+    }
+
+    /// Raises `flag` as soon as monotonic time reaches `at` (checked
+    /// whenever the clock advances: sleeps, slow fake calls, tests).
+    pub fn set_stop_at(&self, at: Duration, flag: Rc<AtomicBool>) {
+        *self.stop_at.borrow_mut() = Some((at, flag));
+    }
+
+    /// Moves the wall clock (only) forward by `d` once monotonic time
+    /// reaches `at`: the machine slept and woke up.
+    pub fn jump_wall_at(&self, at: Duration, d: Duration) {
+        self.wall_jumps.borrow_mut().push((at, d));
+    }
+
+    /// The length of every interruptible `sleep` so far, in order.
+    pub fn sleep_lengths(&self) -> Vec<Duration> {
+        self.sleep_lengths.borrow().clone()
+    }
+
+    /// Runs the scripted actions that are due at the current time.
+    fn fire_due(&self) {
+        let now = self.monotonic.get();
+        if let Some((at, flag)) = &*self.stop_at.borrow()
+            && now >= *at
+        {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut *self.wall_jumps.borrow_mut())
+            .into_iter()
+            .partition(|(at, _)| now >= *at);
+        *self.wall_jumps.borrow_mut() = later;
+        for (_, d) in due {
+            self.advance_wall(d);
+        }
     }
 
     /// Moves only the wall clock forward by `d` (the machine slept, or
@@ -90,6 +144,7 @@ impl Clock for FakeClock {
     fn sleep(&self, d: Duration, stop: &AtomicBool) -> bool {
         self.interruptible_sleeps
             .set(self.interruptible_sleeps.get() + 1);
+        self.sleep_lengths.borrow_mut().push(d);
         self.advance(d);
         !stop.load(Ordering::SeqCst)
     }
@@ -167,6 +222,15 @@ impl FakeLaunchd {
             .entry(label.to_owned())
             .or_default()
             .push_back(result);
+    }
+
+    /// Replaces everything queued for `label` with `result`, which then
+    /// repeats: "from now on launchd says this".
+    pub fn replace(&self, label: &str, result: Result<JobState, OsError>) {
+        self.state
+            .borrow_mut()
+            .queues
+            .insert(label.to_owned(), VecDeque::from([result]));
     }
 
     /// Makes every `job` call take `d` of fake time (a slow `launchctl`).
@@ -394,6 +458,95 @@ impl Signals for FakeSignals {
     }
 }
 
+/// A search result with these matches and nothing else of interest.
+pub fn found(matches: Vec<Match>) -> SearchResult {
+    SearchResult {
+        matches,
+        argv: Vec::new(),
+        output: String::new(),
+        elapsed: Duration::ZERO,
+    }
+}
+
+/// One `search` call the code under test made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchRequest {
+    /// The window asked for.
+    pub window: Window,
+    /// The deadline given.
+    pub deadline: Duration,
+    /// Whether a stop flag was passed in.
+    pub stop_given: bool,
+}
+
+#[derive(Debug, Default)]
+struct LogSearchState {
+    results: VecDeque<Result<SearchResult, OsError>>,
+    requests: Vec<SearchRequest>,
+    advance_per_call: Duration,
+}
+
+/// A fake `log show`: records each request and hands out queued results
+/// in order. With nothing queued it finds nothing (an empty success),
+/// the normal state of a healthy machine.
+#[derive(Debug, Clone)]
+pub struct FakeLogSearch {
+    state: Rc<RefCell<LogSearchState>>,
+    clock: FakeClock,
+}
+
+impl FakeLogSearch {
+    /// A fake with nothing queued. `clock` is advanced on each call
+    /// when `set_advance_per_call` was used.
+    pub fn new(clock: FakeClock) -> FakeLogSearch {
+        FakeLogSearch {
+            state: Rc::new(RefCell::new(LogSearchState::default())),
+            clock,
+        }
+    }
+
+    /// Queues the result of a later search.
+    pub fn push(&self, result: Result<SearchResult, OsError>) {
+        self.state.borrow_mut().results.push_back(result);
+    }
+
+    /// Makes every search take `d` of fake time (a slow `log show`).
+    pub fn set_advance_per_call(&self, d: Duration) {
+        self.state.borrow_mut().advance_per_call = d;
+    }
+
+    /// Every request so far, in order.
+    pub fn requests(&self) -> Vec<SearchRequest> {
+        self.state.borrow().requests.clone()
+    }
+
+    /// Just the windows asked for so far, in order.
+    pub fn windows(&self) -> Vec<Window> {
+        self.requests().into_iter().map(|r| r.window).collect()
+    }
+}
+
+impl LogSearch for FakeLogSearch {
+    fn search(
+        &self,
+        window: Window,
+        deadline: Duration,
+        stop: Option<&AtomicBool>,
+    ) -> Result<SearchResult, OsError> {
+        let mut state = self.state.borrow_mut();
+        state.requests.push(SearchRequest {
+            window,
+            deadline,
+            stop_given: stop.is_some(),
+        });
+        self.clock.advance(state.advance_per_call);
+        state
+            .results
+            .pop_front()
+            .unwrap_or_else(|| Ok(found(Vec::new())))
+    }
+}
+
 #[cfg(test)]
 mod self_tests {
     use super::*;
@@ -573,5 +726,118 @@ mod self_tests {
         let first = &signals.sent()[0];
         assert_eq!(first.at, Duration::from_secs(3));
         assert_eq!(first.log_before, vec!["first"]);
+    }
+
+    #[test]
+    fn clock_stop_at_raises_flag_when_time_reaches_point() {
+        let clock = FakeClock::new(WALL);
+        let flag = Rc::new(AtomicBool::new(false));
+        clock.set_stop_at(Duration::from_secs(10), flag.clone());
+        clock.sleep_uninterruptible(Duration::from_secs(9));
+        assert!(!flag.load(Ordering::SeqCst));
+        // The interruptible sleep that crosses the point sees the flag.
+        assert!(!clock.sleep(Duration::from_secs(1), &flag));
+        assert!(flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn clock_jump_wall_at_moves_only_wall_once() {
+        let clock = FakeClock::new(WALL);
+        clock.jump_wall_at(Duration::from_secs(60), Duration::from_secs(3600));
+        clock.advance(Duration::from_secs(59));
+        assert_eq!(clock.wall(), UtcMicros(WALL.0 + 59_000_000));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(clock.monotonic(), Duration::from_secs(60));
+        assert_eq!(clock.wall(), UtcMicros(WALL.0 + 3_660_000_000));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(clock.wall(), UtcMicros(WALL.0 + 3_661_000_000));
+    }
+
+    #[test]
+    fn clock_records_interruptible_sleep_lengths() {
+        let clock = FakeClock::new(WALL);
+        let stop = AtomicBool::new(false);
+        clock.sleep(Duration::from_secs(60), &stop);
+        clock.sleep_uninterruptible(Duration::from_secs(5));
+        clock.sleep(Duration::from_secs(30), &stop);
+        assert_eq!(
+            clock.sleep_lengths(),
+            vec![Duration::from_secs(60), Duration::from_secs(30)]
+        );
+    }
+
+    #[test]
+    fn launchd_replace_discards_the_queue() {
+        let launchd = FakeLaunchd::new(FakeClock::new(WALL));
+        launchd.push("a", Ok(job_with_pid(Some(pid(10)))));
+        launchd.push("a", Ok(job_with_pid(Some(pid(11)))));
+        launchd.replace("a", Ok(job_with_pid(Some(pid(12)))));
+        assert_eq!(launchd.job("a").unwrap().pid, Some(pid(12)));
+        assert_eq!(launchd.job("a").unwrap().pid, Some(pid(12)));
+    }
+
+    #[test]
+    fn found_has_only_the_matches() {
+        let m = Match { pid: 3, at: WALL };
+        let result = found(vec![m]);
+        assert_eq!(result.matches, vec![m]);
+        assert!(result.argv.is_empty());
+        assert!(result.output.is_empty());
+        assert_eq!(result.elapsed, Duration::ZERO);
+    }
+
+    #[test]
+    fn log_search_records_requests_and_hands_out_queue() {
+        let clock = FakeClock::new(WALL);
+        let search = FakeLogSearch::new(clock.clone());
+        let m = Match { pid: 3, at: WALL };
+        search.push(Ok(found(vec![m])));
+        search.push(Err(OsError::Timeout {
+            cmd: "/usr/bin/log",
+        }));
+        search.set_advance_per_call(Duration::from_secs(7));
+        let stop = AtomicBool::new(false);
+
+        let first = search.search(Window::Since(WALL), Duration::from_secs(60), Some(&stop));
+        assert_eq!(first.unwrap().matches, vec![m]);
+        let second = search.search(
+            Window::Last(Duration::from_secs(600)),
+            Duration::from_secs(1),
+            None,
+        );
+        assert_eq!(
+            second,
+            Err(OsError::Timeout {
+                cmd: "/usr/bin/log"
+            })
+        );
+        // Nothing queued: finds nothing.
+        let third = search.search(Window::Since(WALL), Duration::from_secs(60), None);
+        assert_eq!(third, Ok(found(Vec::new())));
+
+        assert_eq!(clock.monotonic(), Duration::from_secs(21));
+        assert_eq!(
+            search.requests()[..2],
+            [
+                SearchRequest {
+                    window: Window::Since(WALL),
+                    deadline: Duration::from_secs(60),
+                    stop_given: true,
+                },
+                SearchRequest {
+                    window: Window::Last(Duration::from_secs(600)),
+                    deadline: Duration::from_secs(1),
+                    stop_given: false,
+                },
+            ]
+        );
+        assert_eq!(
+            search.windows(),
+            vec![
+                Window::Since(WALL),
+                Window::Last(Duration::from_secs(600)),
+                Window::Since(WALL)
+            ]
+        );
     }
 }

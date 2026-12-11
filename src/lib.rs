@@ -8,6 +8,7 @@ pub mod runner;
 pub mod timefmt;
 pub mod traits;
 pub mod types;
+pub mod watchdog;
 
 #[cfg(test)]
 mod tests;
