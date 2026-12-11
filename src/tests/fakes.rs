@@ -158,6 +158,8 @@ impl Clock for FakeClock {
 #[derive(Debug, Clone, Default)]
 pub struct SharedLog {
     bytes: Rc<RefCell<Vec<u8>>>,
+    /// How many bytes had been written at each `flush`.
+    flush_points: Rc<RefCell<Vec<usize>>>,
 }
 
 impl SharedLog {
@@ -175,6 +177,11 @@ impl SharedLog {
     pub fn lines(&self) -> Vec<String> {
         self.text().lines().map(str::to_owned).collect()
     }
+
+    /// The number of bytes written at each `flush`, in order.
+    pub fn flush_points(&self) -> Vec<usize> {
+        self.flush_points.borrow().clone()
+    }
 }
 
 impl Write for SharedLog {
@@ -184,6 +191,8 @@ impl Write for SharedLog {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        let written = self.bytes.borrow().len();
+        self.flush_points.borrow_mut().push(written);
         Ok(())
     }
 }
@@ -612,6 +621,17 @@ mod self_tests {
         writer.flush().unwrap();
         assert_eq!(log.text(), "one\ntwo\n");
         assert_eq!(log.lines(), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn shared_log_records_where_it_was_flushed() {
+        let log = SharedLog::new();
+        let mut writer = log.clone();
+        writeln!(writer, "one").unwrap();
+        writer.flush().unwrap();
+        writeln!(writer, "two").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(log.flush_points(), vec![4, 8]);
     }
 
     #[test]
