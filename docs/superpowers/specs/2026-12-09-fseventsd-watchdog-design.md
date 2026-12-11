@@ -142,7 +142,7 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 ### Logging
 
 - launchd opens `/var/log/fseventsd-watchdog.log` via `StandardOutPath` and `StandardErrorPath`.
-- One line per event: `2026-12-09T17:30:02Z INFO restart reason=warning pid=56148 ...` (UTC, RFC 3339, level, event, key=value; values containing spaces are double-quoted). Events come from a fixed vocabulary: `start`, `status`, `restart`, `restarted`, `skip`, `deferred`, `warn`, `error`, `stop`. A restart attempt logs `restart` when SIGTERM is sent; this line is also what `--check` reads to find the last restart. Other key names are the builder's call.
+- One line per event: `2026-12-09T17:30:02Z INFO restart reason=warning pid=56148 ...` (UTC, RFC 3339, level, event, key=value; values containing spaces are double-quoted). Events come from a fixed vocabulary: `start`, `status`, `restart`, `restarted`, `skip`, `deferred`, `rate` (the >4-in-2h line, level WARN; renamed from `warn` so level and event do not overlap), `error`, `stop`. A restart attempt logs `restart` when SIGTERM is sent; this line is also what `--check` reads to find the last restart. Other key names are the builder's call.
 - Error lines carry a one-line hint where one exists (e.g. EPERM → "the watchdog must run as root; reinstall with scripts/install.sh"; fseventsd missing → "launchd normally relaunches it within seconds; if this persists, reboot").
 - Start-up line (version, config), hourly status line (`pid`, `footprint_mib`, `age`), every decision to act or not act, every error.
 

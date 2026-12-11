@@ -44,7 +44,7 @@ oxk.3 hints, .16 `--check` FAIL rules, .17 verbose via traits, .18 lock messages
 ```
 Cargo.toml
 src/lib.rs            module list only
-src/main.rs           SIGTERM handler + calls cli::run (thin)
+src/main.rs           SIGTERM handler + calls cli::run (thin); created in Task 11 only
 src/config.rs         Config struct, PRODUCTION const, timing constants
 src/types.rs          Pid, UtcMicros, Target, OsError (+hint), Sig
 src/timefmt.rs        compact timestamp parse, RFC 3339 / --start formatting
@@ -62,19 +62,22 @@ src/restart.rs        restart sequence
 src/watchdog.rs       Watchdog state + tick + run loop
 src/check.rs          --check report
 src/cli.rs            arg parsing + run()
-src/fakes.rs          #[cfg(test)] fakes for the five traits
+src/fakes.rs          #[cfg(test)] fakes; each fake is added by the first task whose tests use it (Tasks 8, 9)
 tests/cli.rs          built-binary tests
 tests/os_contract.rs  real-command contract tests
+tests/scripts.rs      installer/plist checks
 launchd/local.fseventsd-watchdog.plist
 scripts/install.sh  scripts/uninstall.sh
 README.md
 ```
 
+**Per-task gate rule:** every task must pass `cargo clippy --all-targets -- -D warnings` and the full coverage command on its own. So nothing is created before something uses or tests it: `src/main.rs` appears only in Task 11; each fake appears in the first task whose tests use it. Work happens on a feature branch created at execution start (never on `main`); pushing follows the user's chosen execution flow.
+
 ---
 
 ### Task 1: Crate, config and core types
 
-**Files:** Create `Cargo.toml`, `src/lib.rs`, `src/main.rs` (temporary `fn main() {}`), `src/config.rs`, `src/types.rs`.
+**Files:** Create `Cargo.toml`, `src/lib.rs`, `src/config.rs`, `src/types.rs`. (No `src/main.rs` yet: Cargo adds the binary target automatically when Task 11 creates it.)
 
 **Interfaces — Produces:**
 - `pub struct Pid(u32)`; `Pid::new(raw: i64) -> Option<Pid>` (None unless `raw > 1 && raw <= i32::MAX`); `Pid::get(self) -> u32`; `Display`.
@@ -87,7 +90,7 @@ README.md
 
 - [ ] **Step 1: Failing tests** in `src/types.rs`: `pid_rejects_0_1_negative_and_overflow` (`Pid::new(0)`, `(1)`, `(-1)`, `(i64::from(i32::MAX)+1)` are None; `Pid::new(2).unwrap().get()==2`); `secs_floors_negative` (`UtcMicros(-1).secs()==-1`); `hints` (Errno EPERM=1 and EACCES=13 give the root hint; Timeout gives the overload hint; Parse gives None); `display_names_op_and_errno`. In `src/config.rs`: `production_values` asserts every PRODUCTION field against Global Constraints and that `predicate` contains the F1 path.
 - [ ] **Step 2:** `cargo test` → fails to compile (types missing).
-- [ ] **Step 3:** Implement. `Cargo.toml`: `[package] name = "fseventsd-watchdog" edition = "2024"`, `[lib] name = "fseventsd_watchdog"`, `[[bin]] name = "fseventsd-watchdog"`.
+- [ ] **Step 3:** Implement. `Cargo.toml`: `[package] name = "fseventsd-watchdog" edition = "2024"`, `[lib] name = "fseventsd_watchdog"`, `[dependencies] libc = "0.2.191"`.
 - [ ] **Step 4:** `cargo test && cargo clippy --all-targets -- -D warnings` → pass.
 - [ ] **Step 5:** Commit `feat: crate skeleton, config and core types`.
 
@@ -113,7 +116,7 @@ Escaping rule: a value is double-quoted if it is empty or contains space, `"`, `
 
 ### Task 4: Child runner, traits, Launchd adapter
 
-**Files:** Create `src/runner.rs`, `src/traits.rs`, `src/os/mod.rs`, `src/os/launchd.rs`, `src/fakes.rs` (`#[cfg(test)]`, declared in `lib.rs` as `#[cfg(test)] mod fakes;`), `tests/os_contract.rs`.
+**Files:** Create `src/runner.rs`, `src/traits.rs`, `src/os/mod.rs`, `src/os/launchd.rs`, `tests/os_contract.rs`.
 
 **Interfaces — Produces:**
 - `runner::ChildOutput { pub status: i32, pub stdout: String, pub stderr: String, pub elapsed: Duration }` (lossy UTF-8).
@@ -127,44 +130,42 @@ Escaping rule: a value is double-quoted if it is empty or contains space, `"`, `
   - `pub trait Clock { fn monotonic(&self) -> Duration; fn wall(&self) -> UtcMicros; fn sleep(&self, d: Duration, stop: &AtomicBool) -> bool /* false if stopped */; fn sleep_uninterruptible(&self, d: Duration); }`
 - `os::launchd::parse_job(stdout: &str, status: i32) -> Result<JobState, OsError>`: status 113 → `Ok(loaded:false)`; other non-zero → `Exit`; status 0 → loaded; `pid` from the line matching exactly `\tpid = <digits>` (one tab: top level only) via `Pid::new`; `last_exit` from `\tlast exit code = <rest>`; a `pid` value that `Pid::new` rejects → `Parse`.
 - `os::launchd::RealLaunchd<'a> { pub cfg: &'a Config, pub stop: &'a AtomicBool }` implements `Launchd` via `runner::run(cfg.launchctl, ["print", "system/<label>"], cfg.launchctl_deadline, cfg.output_cap, Some(stop))`.
-- `fakes::FakeLaunchd` (queue of `Result<JobState, OsError>` per label; repeats the last).
 
-- [ ] **Step 1: Failing tests.** Runner, using fake executables written by the test into a unique temp dir (`#!/bin/sh` scripts, `chmod 755`; `cmd` arg must be `&'static str`, so tests `Box::leak` the path): `normal_output`, `nonzero_exit_is_ok_with_status`, `deadline_kills_and_reaps_group` (script `sleep 30 & sleep 30`; deadline 200 ms; returns Timeout in < 2 s; the background `sleep`'s pid, echoed to a file, is gone), `output_over_cap_is_error` (`yes | head -c 2000000`, cap 1 MiB), `missing_executable_is_spawn_error`, `stop_flag_interrupts_wait`, `stop_none_ignores_flag` (flag set, `sleep 0.3` completes Ok), `env_is_cleared` (`env` output is exactly `PATH=/usr/bin:/bin`). `parse_job`: `parses_running_job` (fixture = the real output captured 2026-12-11, trimmed: `state = running`, `\tpid = 32084`, nested `\t\tpid = 9` line ignored, `last exit code = 0`); `no_pid_line_is_not_running` (Review Focus 4); `status_113_is_not_loaded`; `other_status_is_exit_error`; `pid_1_is_parse_error`. Contract test in `tests/os_contract.rs` (via the lib API with `PRODUCTION`): `launchctl_fseventsd_has_pid_and_path` (real `RealLaunchd.job("com.apple.fseventsd")` → `loaded && pid.is_some()`; Task 6 adds the path assertion).
+- [ ] **Step 1: Failing tests.** Runner, using fake executables written by the test into a unique temp dir (`#!/bin/sh` scripts, `chmod 755`; `cmd` arg must be `&'static str`, so tests `Box::leak` the path): `normal_output`, `nonzero_exit_is_ok_with_status`, `deadline_kills_and_reaps_group` (script `sleep 30 & sleep 30`; deadline 200 ms; returns Timeout in < 2 s; the background `sleep`'s pid, echoed to a file, is gone or a zombie — poll `kill(pid,0)` up to 1 s, since a reparented zombie still answers until launchd reaps it), `output_over_cap_is_error` (`yes | head -c 2000000`, cap 1 MiB), `missing_executable_is_spawn_error`, `stop_flag_interrupts_wait`, `stop_none_ignores_flag` (flag set, `sleep 0.3` completes Ok), `env_is_cleared` (fake prints `$PATH|$HOME|$USER|$LLVM_PROFILE_FILE` → exactly `/usr/bin:/bin|||`; `/bin/sh` itself adds PWD/SHLVL/_, so do not compare whole `env` output). `parse_job`: `parses_running_job` (fixture = the real output captured 2026-12-11, trimmed: `state = running`, `\tpid = 32084`, nested `\t\tpid = 9` line ignored, `last exit code = 0`); `no_pid_line_is_not_running` (Review Focus 4); `status_113_is_not_loaded`; `other_status_is_exit_error`; `pid_1_is_parse_error`. Contract test in `tests/os_contract.rs` (via the lib API with `PRODUCTION`): `launchctl_fseventsd_has_pid_and_path` (real `RealLaunchd.job("com.apple.fseventsd")` → `loaded && pid.is_some()`; Task 6 adds the path assertion).
 - [ ] **Step 2:** run → fail. **Step 3:** implement. **Step 4:** `cargo test` pass. **Step 5:** commit `feat: child runner, traits, launchd adapter`.
 
 ### Task 5: Log search adapter
 
-**Files:** Create `src/os/logsearch.rs`; modify `src/fakes.rs`, `tests/os_contract.rs`.
+**Files:** Create `src/os/logsearch.rs`; modify `tests/os_contract.rs`.
 
 **Interfaces — Produces:**
 - `parse_records(out: &str, image: &str) -> Vec<Match>`: a line is a record iff it is `<23-byte compact ts> <type 1–2 chars, padded to 2> <image>[<pid digits>:<tid hex>] ` — where `<image>` is the basename (`fseventsd` or, in the contract test, `logger`); anything after the `]` is ignored (`[subsystem:category]` or `(library)`, oxk.36). All other lines ignored.
 - `build_args(window: &Window, predicate: &str) -> Vec<String>`: `["show","--style","compact","--timezone","UTC", ("--start", format_start_arg(t)) | ("--last", "<secs>s"), "--predicate", predicate]`.
 - `RealLogSearch<'a> { pub cfg: &'a Config, pub predicate: &'a str, pub image: &'a str }` implements `LogSearch`; non-zero status → `Exit`.
-- `fakes::FakeLogSearch` (records each `Window` it was asked for; returns queued results).
+- `pub fn poll_since(now: UtcMicros, last_success: Option<UtcMicros>, target_start: UtcMicros) -> UtcMicros` = `max(target_start, min(last_success.map_or(now, |t| t − 60 s), now − 300 s))` (the spec's window rule; Task 9 and the contract test both use it).
+- `pub fn is_record_header(line: &str) -> bool`: 23-byte compact ts, space, type, space(s), then any process name (may contain spaces) followed by `[<digits>:<hex>]`. `parse_records` uses it and then requires the name == image.
 
-- [ ] **Step 1: Failing tests:** `parses_incident_line` (F9 line → pid 56148, `at` = 14:23:50.325); `ignores_header_and_filtering_lines`; `pid_comes_from_header_not_message` (Review Focus 3: a `logger[7]` record whose message contains `fseventsd[1234:5]`, plus a continuation line starting with `fseventsd[99:1]` → no fseventsd match); `activity_record_with_library_parens` parses; `wrong_image_ignored`; `build_args_since_has_offset` (contains `"2026-12-11 17:11:54+0000"`, `--timezone UTC`); `build_args_last`. Contract tests (each guarded: skip with `eprintln!` only if `/usr/bin/log` is missing — never on macOS): `real_predicate_runs` (production predicate, `Last(120s)`, Ok); `real_records_parse_or_are_known` (`log show --style compact --timezone UTC --last 30s` raw via `runner::run`: every stdout line is a record per a generic header regex-free check, starts with `Timestamp`, or is a continuation line (does not start with a digit)); `logger_probe_round_trip` (oxk.30: write `fswd-probe-<pid>-<nanos>` with `/usr/bin/logger`; then loop up to 10 s: `RealLogSearch { predicate: "process == \"logger\" AND eventMessage == \"<probe>\"", image: "logger" }.search(Window::Since(wall_now - 60 s))`; assert one match whose `at` is within 5 s of the wall clock taken at write time).
+- [ ] **Step 1: Failing tests:** `parses_incident_line` (F9 line → pid 56148, `at` = 14:23:50.325); `ignores_header_and_filtering_lines`; `pid_comes_from_header_not_message` (Review Focus 3: a `logger[7]` record whose message contains `fseventsd[1234:5]`, plus a continuation line starting with `fseventsd[99:1]` → no fseventsd match); `activity_record_with_library_parens` parses; `wrong_image_ignored`; `build_args_since_has_offset` (contains `"2026-12-11 17:11:54+0000"`, `--timezone UTC`); `build_args_last`; `poll_since_table` (no last success → now−300 s; last success 10 min ago → that −60 s; target start later than both → target start); `header_allows_spaces_in_name`. Contract tests (each guarded: skip with `eprintln!` only if `/usr/bin/log` is missing — never on macOS): `real_predicate_runs` (production predicate, `Last(120s)`, Ok); `real_records_parse_or_are_known` (`log show --style compact --timezone UTC --last 30s` raw via `runner::run`: every stdout line either satisfies `is_record_header` (names with spaces like `iStat Menus Menubar[3421:470d]` included), is the `Timestamp               Ty Process[PID:TID]` column header, or is a continuation line that does not start with a 23-byte timestamp; any line that starts with a timestamp but fails `is_record_header` fails the test); `logger_probe_round_trip` (oxk.30: write `fswd-probe-<pid>-<nanos>` with `/usr/bin/logger`; then loop up to 10 s: `RealLogSearch { predicate: "process == \"logger\" AND eventMessage == \"<probe>\"", image: "logger" }.search(Window::Since(poll_since(wall_now, None, wall_now − 3600 s)))`; assert one match whose `at` is within 5 s of the wall clock taken at write time).
 - [ ] **Steps 2–5:** fail; implement; pass (incl. `cargo test --test os_contract`); commit `feat: unified log search adapter`.
 
 ### Task 6: Procs and Signals adapters
 
-**Files:** Create `src/os/procs.rs`, `src/os/signals.rs`; modify `src/fakes.rs`, `tests/os_contract.rs`.
+**Files:** Create `src/os/procs.rs`, `src/os/signals.rs`; modify `tests/os_contract.rs`.
 
 **Interfaces — Produces:**
-- Shims (branch-free, `unsafe`): `rusage_raw(pid: i32) -> (i32 /*rc*/, i32 /*errno*/, u64 /*ri_phys_footprint*/)`; `bsdinfo_raw(pid) -> (i32, i32, i64 /*tvsec*/, i64 /*tvusec*/, u32 /*uid*/)`; `pidpath_raw(pid) -> (i32, i32, Vec<u8>)`; `kill_raw(pid: i32, sig: i32) -> (i32, i32)`. Errno read via `std::io::Error::last_os_error().raw_os_error().unwrap_or(0)`.
+- Shims (branch-free, `unsafe`): `rusage_raw(pid: i32) -> (i32 /*rc*/, i32 /*errno*/, u64 /*ri_phys_footprint*/)`; `bsdinfo_raw(pid) -> (i32, i32, u64 /*pbi_start_tvsec*/, u64 /*pbi_start_tvusec*/, u32 /*pbi_uid*/)` (libc declares them u64); `pidpath_raw(pid) -> (i32, i32, Vec<u8>)`; `kill_raw(pid: i32, sig: i32) -> (i32, i32)`. Errno read via `std::io::Error::last_os_error().raw_os_error().unwrap_or(0)`.
 - Pure: `map_footprint(rc, errno, v) -> Result<u64, OsError>`; `map_bsdinfo(rc, errno, sec, usec, uid) -> (Result<UtcMicros,_>, Result<u32,_>)` (success iff `rc == size_of::<proc_bsdinfo>()`); `map_path(rc, errno, buf) -> Result<Vec<u8>, OsError>` (truncate to `rc`); `map_kill(rc, errno) -> Result<(), OsError>`.
 - `RealProcs` implements `Procs` (per-field results, oxk.38; `is_alive` = `kill(pid, 0) == 0 || errno == EPERM`); `RealSignals` implements `Signals`.
-- `fakes::FakeProcs` (map `Pid -> Snapshot`, mutable alive set), `fakes::FakeSignals` (records `(Pid, Sig)`; can be told to fail).
 
 - [ ] **Step 1: Failing tests:** pure maps with injected values: success, `rc=-1 errno=EPERM`, `rc=0` short bsdinfo, path truncation, kill ESRCH. Real-target tests: `own_process_snapshot` (own pid: footprint > 0, start within the last hour and ≤ now, uid == `getuid()`, exe_path == `std::env::current_exe()` bytes); `spawned_sleep_snapshot_and_term` (spawn `/bin/sleep 30`; snapshot start ≥ test start − 1 s; `RealSignals.send(Term)` → child exits with signal 15; `is_alive` false after reap); contract `fseventsd_path_matches_f1` (real launchd pid → `RealProcs.snapshot(pid).exe_path == F1`; footprint and start are `Err(Errno{errno: EPERM})` when non-root — assert that shape).
 - [ ] **Steps 2–5:** fail; implement; pass; commit `feat: process info and signal adapters`.
 
 ### Task 7: Clock and single-instance lock
 
-**Files:** Create `src/os/clock.rs`, `src/os/lock.rs`; modify `src/fakes.rs`.
+**Files:** Create `src/os/clock.rs`, `src/os/lock.rs`.
 
 **Interfaces — Produces:**
 - `RealClock { origin: Instant }` (`RealClock::new()`); `sleep` in slices ≤ 250 ms checking `stop` (`Ordering::SeqCst`); `wall` from `SystemTime` (µs). Doc comment: `Instant` pauses during system sleep, deliberately (cooldown stretches; conservative).
-- `fakes::FakeClock` (`Cell` monotonic + wall; `sleep` advances both by `d` and returns `!stop`; `advance_wall(d)` for the wake-from-sleep case).
 - `pub struct LockStat { pub is_regular: bool, pub uid: u32, pub mode: u32, pub nlink: u64 }`; `pub enum LockCheck { Ours, NotOurs(&'static str /*reason*/) }`; `classify_lock(st: &LockStat, owner_uid: u32) -> LockCheck` (Ours iff regular, uid == owner, `mode & 0o077 == 0`, nlink == 1; never chmods).
 - `pub enum LockOutcome { Held(OwnedFd), Contended, Unlocked(String /*reason*/) }`; `acquire_lock(path: &str, owner_uid: u32) -> LockOutcome`: `open(O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, 0o600)` → error → `Unlocked("not running as root; the lock is skipped")` for EACCES/EPERM, else `Unlocked(<errno text>)`; `fstat` → `classify_lock` → NotOurs → `Unlocked(reason)`; `flock(LOCK_EX|LOCK_NB)` → EWOULDBLOCK → `Contended`. Shims branch-free; mapping pure (`map_open`, `map_flock`).
 
@@ -173,38 +174,40 @@ Escaping rule: a value is double-quoted if it is empty or contains space, `"`, `
 
 ### Task 8: Restart sequence
 
-**Files:** Create `src/restart.rs`.
+**Files:** Create `src/restart.rs`, `src/fakes.rs` (declared in `lib.rs` as `#[cfg(test)] mod fakes;`).
 
-**Interfaces — Consumes:** traits, `Config`, `logline`. **Produces:** `pub enum RestartOutcome { Relaunched { new_pid: Pid, after: Duration }, NotBack, Aborted(String /*identity mismatch reason*/), SignalFailed(OsError) }`; `pub fn verify_identity(cfg: &Config, l: &impl Launchd, p: &impl Procs, t: &Target) -> Result<(), String>` (launchd pid == t.pid; exe_path == `cfg.fseventsd_path` bytes; start == t.start; uid == 0 (oxk.24); any field error → Err with the field name); `pub fn restart(cfg, l, p, s, clock, t: &Target, log: &mut impl Write) -> RestartOutcome`.
+**Interfaces — Consumes:** traits, `Config`, `logline`. **Produces:**
+- Fakes (used here and in Tasks 9–10): `FakeLaunchd` (queue of `Result<JobState, OsError>` per label; repeats the last; optional per-call clock advance), `FakeProcs` (map `Pid -> Snapshot`, alive set that can change after N `is_alive` calls), `FakeSignals` (records `(Pid, Sig)`; can be told to fail), `FakeClock` (`Cell` monotonic + wall; `sleep` advances both by `d` and returns `!stop`; `advance_wall(d)`; can set the stop flag when monotonic passes a given time). Every fake method must be exercised by some test in the task that adds it.
+- `pub enum RestartOutcome { Relaunched { new_pid: Pid, after: Duration }, NotBack, Aborted { reason: String, term_sent: bool }, SignalFailed(OsError) }`; `pub fn sent_term(&self) -> bool` (true for Relaunched, NotBack, SignalFailed, and Aborted with `term_sent`): the caller starts the cooldown and counts toward the rate warning iff this is true; `pub fn verify_identity(cfg: &Config, l: &impl Launchd, p: &impl Procs, t: &Target) -> Result<(), String>` (launchd pid == t.pid; exe_path == `cfg.fseventsd_path` bytes; start == t.start; uid == 0 (oxk.24); any field error → Err with the field name); `pub fn restart(cfg, l, p, s, clock, t: &Target, reason: &str, footprint: Option<u64>, log: &mut impl Write) -> RestartOutcome`.
 
-Sequence (spec "Restart sequence" + "Stopping"): verify → SIGTERM (log `restart` line is written by the caller just before calling this; see Task 9) → from here use `sleep_uninterruptible` and `Launchd` calls made with the stop flag ignored (the `Launchd` impl passed in is constructed with a never-set flag by the caller) → poll `is_alive` every 250 ms up to 10 s → if alive: verify again → SIGKILL → wait ≤ 5 s → poll `job(fseventsd_label)` every 1 s until a pid ≠ t.pid or the 50 s deadline measured from SIGTERM by `clock.monotonic()`. Logs `restarted new_pid=… after_ms=…` (INFO) or `error what=relaunch` with hint "launchd normally relaunches it within seconds; if this persists, reboot".
+Sequence (spec "Restart sequence" + "Stopping"): verify (mismatch → `skip reason=identity detail=<reason>` line, `Aborted { term_sent: false }`, no signal) → write the `restart reason=<reason> pid=… footprint_mib=…` line → SIGTERM (`restart` is logged here and only here, so `--check` never sees a restart that was not attempted) → from here use `sleep_uninterruptible` and `Launchd` calls made with the stop flag ignored (the `Launchd` impl passed in is constructed with a never-set flag by the caller) → poll `is_alive` every 250 ms up to 10 s → if alive: verify again → SIGKILL → wait ≤ 5 s → poll `job(fseventsd_label)` every 1 s until a pid ≠ t.pid or the 50 s deadline measured from SIGTERM by `clock.monotonic()`. Logs `restarted new_pid=… after_ms=…` (INFO) or `error what=relaunch` with hint "launchd normally relaunches it within seconds; if this persists, reboot".
 
-- [ ] **Step 1: Failing tests (fakes + FakeClock):** `identity_mismatch_each_field_aborts_without_signal` (pid, path, start, uid, launchd error — table); `term_exits_then_relaunch`; `term_ignored_then_kill` (alive for > 10 s; second identity check passes; Kill sent); `identity_changes_before_kill_aborts_kill`; `never_relaunches_is_notback_within_50s` (monotonic at return − at SIGTERM ≤ 50 s even when each fake launchctl call advances the clock by 10 s); `signal_error_is_signalfailed`.
+- [ ] **Step 1: Failing tests (fakes + FakeClock):** `identity_mismatch_each_field_aborts_without_signal` (pid, path, start, uid, launchd error — table; asserts no `restart` line, `term_sent == false`, `sent_term() == false`); `restart_line_written_immediately_before_term`; `term_exits_then_relaunch`; `term_ignored_then_kill` (alive for > 10 s; second identity check passes; Kill sent); `identity_changes_before_kill_aborts_kill` (`Aborted { term_sent: true }`, `sent_term()`); `never_relaunches_is_notback_within_50s` (monotonic at return − at SIGTERM ≤ 50 s even when each fake launchctl call advances the clock by 10 s); `signal_error_is_signalfailed`.
 - [ ] **Steps 2–5:** fail; implement; pass; commit `feat: guarded restart sequence`.
 
 ### Task 9: Watchdog decisions and loop
 
-**Files:** Create `src/watchdog.rs`.
+**Files:** Create `src/watchdog.rs`; modify `src/fakes.rs` (add `FakeLogSearch`: records each `Window` asked for; returns queued results).
 
-**Interfaces — Produces:** `pub struct Watchdog<'a, L, P, S, G, C>` with `pub fn new(cfg: &'a Config, l, p, s, g, c, stop: &'a AtomicBool, out: W) -> Self` (W: `Write`); `pub fn tick(&mut self)`; `pub fn run(&mut self) -> i32` (writes `start` line incl. version and config summary; loops `tick` with monotonic next-tick scheduling — if more than one tick behind, `next = now + TICK` (no burst, oxk.41); `sleep(until next, stop)`; on stop writes `stop` and returns 0). `restart` is called with a `Launchd` that ignores stop (generic param `L2` or the same `L` plus a `never: AtomicBool`; builder's call).
+**Interfaces — Produces:** `pub struct Watchdog<'a, L: Launchd, R: Launchd, P: Procs, S: Signals, G: LogSearch, C: Clock, W: Write>` with `pub fn new(cfg: &'a Config, launchd: L, restart_launchd: R, p: P, s: S, g: G, c: C, stop: &'a AtomicBool, out: W) -> Self` (`restart_launchd` is the stop-ignoring instance passed to `restart`; in production a `RealLaunchd` built with a never-set flag); `pub fn tick(&mut self)`; `pub fn run(&mut self) -> i32` (writes `start` line incl. version and config summary; checks the stop flag before every tick; loops `tick` with monotonic next-tick scheduling — if more than one tick behind, `next = now + TICK` (no burst, oxk.41); `sleep(until next, stop)`; on stop writes `stop` and returns 0).
 
 State and rules (spec "Trigger 1", "Trigger 2", "Safety rails"):
 - target = `job(fseventsd_label)` pid + `snapshot.start`; Err/None → `skip` line, clear per-target state.
 - Target change → reset size counter, drop deferred warning (logged `skip reason=target_changed`) (Review Focus 2).
 - Size: footprint > `THRESHOLD_BYTES` twice in a row for same target → candidate.
-- Warning: every 2nd tick: `Since(max(target.start, min(last_success − 60 s, now − 300 s)))` (wall clock; before the first success `last_success` is the startup search's start time once it succeeds, else the window is `now − 300 s` clamped the same way); on success set `last_success = wall at search start`; matches with pid == target pid and `at.secs() >= start.secs()` → candidate; others → `skip reason=stale`. Startup search: `Since(target.start)` with `startup_deadline`, first tick, then retried no sooner than 600 s after the last attempt; normal poll runs on every poll tick regardless (Review Focus 5); dropped if target changes.
+- Warning: every 2nd tick: `Since(poll_since(now, last_success, target.start))` (Task 5); on success set `last_success = wall at search start`; matches with pid == target pid and `at.secs() >= start.secs()` → candidate; others → `skip reason=stale`. Startup search: `Since(target.start)` with `startup_deadline`, first tick, then retried no sooner than 600 s after the last attempt; normal poll runs on every poll tick regardless (Review Focus 5); dropped if target changes.
 - Act once per attempt (oxk.39): after a SIGTERM to target T for a warning, warnings for T are ignored (`skip reason=already_acted`).
-- Gates in order: min age (wall − start ≥ 60 s) → cooldown (monotonic since last SIGTERM ≥ 900 s; else `deferred` once per tick, warning remembered as target) → identity (inside `restart`). Log `restart reason=warning|size pid=… footprint_mib=…` then call `restart`.
+- Gates in order: min age (wall − start ≥ 60 s) → cooldown (monotonic since last SIGTERM ≥ 900 s; else `deferred` once per tick, warning remembered as target) → identity (inside `restart`). Then call `restart(…, reason, footprint, …)`; start the cooldown and record the rate entry iff `outcome.sent_term()`. A stop flag set before `restart` is called abandons the attempt; once called, `restart` runs to completion.
 - Rate: keep SIGTERM monotonic times; if > 4 within 7200 s log `WARN rate restarts=<n> window_s=7200`.
-- Errors: an error whose `Display` equals the previous tick's for the same source is not re-logged; count repeats; the hourly `status` line includes `repeats=<n>`; first success after errors logs `INFO status recovered=<source>` (oxk.35).
+- Errors: an error whose `Display` equals the previous tick's for the same source is not re-logged; count repeats; the hourly `status` line is `INFO status pid=<n> footprint_mib=<n> age_s=<n> repeats=<n>` (fields from the spec; `?` for an unavailable value); first success after errors logs `INFO status recovered=<source>` (oxk.35).
 - Non-root: footprint EPERM on the first tick logs `ERROR error what=footprint` with the root hint.
 
-- [ ] **Step 1: Failing tests (all fakes):** `size_two_readings_restarts`, `size_one_reading_then_drop_resets`, `size_counter_resets_on_target_change`; `warning_for_current_target_restarts`, `warning_before_start_is_stale`, `warning_same_second_as_start_accepted`, `warning_wrong_pid_ignored`, `warning_acted_once_per_attempt`; `cooldown_defers_then_acts_when_over` (warning at t+5 min after a restart → `deferred`, restart at t+15 min); `deferred_dropped_on_target_change`; `min_age_blocks_young_process`; `rate_warn_after_five_in_two_hours` (cooldown makes this reachable only via 5 restarts 15 min apart: assert WARN on the 5th); `window_never_before_target_start` and `window_widens_after_failed_search` (assert the exact `Window::Since` values requested from `FakeLogSearch`); `startup_search_timeout_does_not_block_poll` and `startup_retry_after_600s`; `wake_from_sleep_runs_one_tick_and_bounds_window` (Review Focus 1); `target_change_resets_counter_and_drops_deferred` (Review Focus 2); `launchd_error_skips_tick`; `repeated_error_logged_once_then_counted_then_recovered`; `hourly_status_line`; `run_writes_start_and_stop_and_returns_0` (stop flag set from the fake clock after 3 ticks).
+- [ ] **Step 1: Failing tests (all fakes):** `size_two_readings_restarts`, `size_one_reading_then_drop_resets`, `size_counter_resets_on_target_change`; `warning_for_current_target_restarts`, `warning_before_start_is_stale`, `warning_same_second_as_start_accepted`, `warning_wrong_pid_ignored`, `warning_acted_once_per_attempt`; `cooldown_defers_then_acts_when_over` (warning at t+5 min after a restart → `deferred`, restart at t+15 min); `deferred_dropped_on_target_change`; `min_age_blocks_young_process`; `rate_warn_after_five_in_two_hours` (cooldown makes this reachable only via 5 restarts 15 min apart: assert WARN on the 5th); `window_never_before_target_start` and `window_widens_after_failed_search` (assert the exact `Window::Since` values requested from `FakeLogSearch`); `startup_search_timeout_does_not_block_poll` and `startup_retry_after_600s`; `wake_from_sleep_runs_one_tick_and_bounds_window` (Review Focus 1); `target_change_resets_counter_and_drops_deferred` (Review Focus 2); `launchd_error_skips_tick`; `repeated_error_logged_once_then_counted_then_recovered`; `hourly_status_line` (asserts `pid=`, `footprint_mib=`, `age_s=`, `repeats=`); `aborted_identity_starts_no_cooldown` (identity mismatch, then a valid candidate on the next tick restarts without waiting 15 min); `size_over_during_cooldown_logged_once_per_tick_then_acts`; `startup_search_dropped_on_target_change`; `launchd_none_logs_skip_with_relaunch_hint`; `footprint_eperm_first_tick_logs_root_hint`; `stop_before_restart_abandons` and `stop_during_restart_completes_sequence` (stop flag set by `FakeClock` after SIGTERM: Kill/relaunch polling still happen; `run` returns 0 afterwards); `run_writes_start_and_stop_and_returns_0` (stop flag set from the fake clock after 3 ticks).
 - [ ] **Steps 2–5:** fail; implement; pass; commit `feat: watchdog triggers, safety rails and loop`.
 
 ### Task 10: `--check`
 
-**Files:** Create `src/check.rs`.
+**Files:** Create `src/check.rs` (uses the Task 8–9 fakes).
 
 **Interfaces — Produces:** `pub fn check(cfg, l, p, g, c, log_text: Result<String, OsError>, verbose: bool, out: &mut impl Write) -> i32` (0/1). Prints each sub-check line as soon as it is computed (oxk.29) as `format!("{:<14}{}  [{}]", name + ":", value, OK|FAIL)`, then `OK` or `PROBLEMS: a, b`. In verbose mode, detail lines indented 4 spaces under each, taken only from trait results (`JobState.raw`, `SearchResult.argv/output/elapsed`, snapshot fields) (oxk.17). Before the warning search print `    searching the log (up to 60 s)...` (always).
 
@@ -216,16 +219,16 @@ FAIL rules (oxk.16):
 - warning: OK `none in the last 10 min`; FAIL if a match for the current pid (value notes the watchdog acts within 2 min unless in cooldown); OK with `(old process)` for other pids; FAIL on search error.
 - last restart: always OK; `none in log` or `<time UTC> reason=<r> cooldown_left≈<m>m (from log; an estimate)` (oxk.40).
 
-- [ ] **Step 1: Failing tests (fakes):** `all_ok_exit_0` (full expected text pinned as a string literal), one `*_fails` test per FAIL rule asserting the line and the `PROBLEMS:` line, `non_root_footprint_fails_with_sudo_hint`, `verbose_shows_raw_launchctl_and_log_argv`, `last_restart_none`, `last_restart_estimate_from_escaped_line`.
+- [ ] **Step 1: Failing tests (fakes):** `all_ok_exit_0` (full expected text pinned as a string literal), one `*_fails` test per FAIL rule asserting the line and the `PROBLEMS:` line, `non_root_footprint_fails_with_sudo_hint`, `verbose_shows_raw_launchctl_and_log_argv`, `verbose_shows_identity_footprint_fraction_min_age_and_source_line` (the spec's full verbose list: identity checks, footprint bytes and fraction of 1 GiB, minimum-age state, the log line the last restart was read from, UTC labels), `last_restart_none`, `last_restart_estimate_from_escaped_line`.
 - [ ] **Steps 2–5:** fail; implement; pass; commit `feat: --check report`.
 
 ### Task 11: CLI, main and built-binary tests
 
 **Files:** Create `src/cli.rs`, `tests/cli.rs`; replace `src/main.rs`.
 
-**Interfaces — Produces:** `pub enum Mode { Daemon, Check { verbose: bool }, Version, Help }`; `pub fn parse_args(args: &[String]) -> Result<Mode, String>` (accepts `--check --verbose` in either order; anything else → Err(usage)); `pub fn run(args: &[String], stop: &AtomicBool, out: &mut impl Write, err: &mut impl Write) -> i32` (builds real adapters from `PRODUCTION`; Daemon: `acquire_lock` → Contended → ERROR line, hint "the installed watchdog is already running; use --check to inspect it", return 1; Unlocked → ERROR line with reason, continue; then `Watchdog::run`). `main.rs`: `static STOP: AtomicBool`; `extern "C" fn on_term(_: c_int) { STOP.store(true, SeqCst) }`; install with `sigaction` (`// SAFETY:`); `std::process::exit(cli::run(&args, &STOP, &mut stdout().lock(), &mut stderr().lock()))`.
+**Interfaces — Produces:** `pub enum Mode { Daemon, Check { verbose: bool }, Version, Help }`; `pub fn parse_args(args: &[String]) -> Result<Mode, String>` (accepts `--check --verbose` in either order; anything else → Err(usage)); `pub fn run(cfg: &Config, args: &[String], stop: &AtomicBool, out: &mut impl Write, err: &mut impl Write) -> i32` (builds real adapters from `cfg`; `main` passes `&PRODUCTION`; reads `cfg.log_file` for `--check`; Daemon: `acquire_lock(cfg.lock_path, cfg.lock_owner_uid)`; Contended → ERROR line, hint "the installed watchdog is already running; use --check to inspect it", return 1; Unlocked → ERROR line with reason, continue; then `Watchdog::run`). `main.rs`: `static STOP: AtomicBool`; `extern "C" fn on_term(_: c_int) { STOP.store(true, SeqCst) }`; install with `sigaction` (`// SAFETY:`); `std::process::exit(cli::run(&PRODUCTION, &args, &STOP, &mut stdout().lock(), &mut stderr().lock()))`.
 
-- [ ] **Step 1: Failing tests:** unit: `parse_args` table (none, `--check`, both orders of `--check --verbose`, `--verbose` alone → Err, `--version`, `--help`, `-x` → Err). Built binary (`env!("CARGO_BIN_EXE_fseventsd-watchdog")`, environment inherited so `LLVM_PROFILE_FILE` passes through; each test asserts `geteuid() != 0` first): `version_prints_crate_version`, `help_exit_0`, `usage_exit_2_on_stderr`, `check_as_user_exits_1_with_footprint_fail` (contains `footprint:` and `run with sudo`), `daemon_starts_and_stops_on_sigterm` (spawn in its own process group; read stdout until a line containing ` start ` (≤ 10 s); `kill(pid, SIGTERM)`; exits 0 within 2 s; stdout contains ` stop`; on overrun `killpg` the group and fail).
+- [ ] **Step 1: Failing tests:** unit: `parse_args` table (none, `--check`, both orders of `--check --verbose`, `--verbose` alone → Err, `--version`, `--help`, `-x` → Err); with a test `Config` (temp `lock_path`, `lock_owner_uid = getuid()`, temp `log_file`, production commands): `daemon_contended_exits_1_with_hint` (test holds the lock first via `acquire_lock`), `daemon_held_runs_and_stops` (stop flag preset → writes `start` and `stop`, returns 0), `check_reads_missing_log_file` and `check_reads_present_log_file` (so these branches never depend on whether the real watchdog is installed on this Mac). Built binary (`env!("CARGO_BIN_EXE_fseventsd-watchdog")`, environment inherited so `LLVM_PROFILE_FILE` passes through; each test asserts `geteuid() != 0` first): `version_prints_crate_version`, `help_exit_0`, `usage_exit_2_on_stderr`, `check_as_user_exits_1_with_footprint_fail` (contains `footprint:` and `run with sudo`), `daemon_starts_and_stops_on_sigterm` (spawn in its own process group; read stdout until a line containing ` start ` (≤ 10 s); `kill(pid, SIGTERM)`; exits 0 within 2 s; stdout contains ` stop`; on overrun `killpg` the group and fail).
 - [ ] **Steps 2–5:** fail; implement; pass; then run the full gate: `cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100` — fix gaps by adding tests (never exclusions); commit `feat: command line and daemon entry point`.
 
 ### Task 12: Install, uninstall, plist, README
@@ -237,11 +240,12 @@ FAIL rules (oxk.16):
 - uninstall.sh: idempotent, per spec.
 - README: what it does and why; install from Terminal (not via an agent's `!`); `sudo /usr/local/libexec/fseventsd-watchdog --check` (and when to run it: after install, after a macOS update, when the Mac feels slow); Background Items notice; restart cost (Time Machine deep scan, watcher rescans); how to judge success (after the next warning: `restart reason=warning` then `restarted` within ~3 min, no stall); manual `sudo` run while installed makes the launchd copy exit and respawn; unsigned local build trust note; uninstall.
 
-- [ ] **Step 1: Failing check** — add `tests/scripts.rs`: `scripts_parse` (`bash -n` on both scripts exits 0), `plist_lints` (`/usr/bin/plutil -lint`), `plist_values` (`/usr/bin/plutil -extract ProcessType raw` == `Interactive`, `ExitTimeOut` == 60, `ProgramArguments.0` == binary path), `install_refuses_root_and_contains_no_unguarded_sudo_before_build` (grep: first `sudo` line number > the `cargo build --release` line number).
+- [ ] **Step 1: Failing check** — add `tests/scripts.rs`: `scripts_parse` (`bash -n` on both scripts exits 0), `plist_lints` (`/usr/bin/plutil -lint`), `plist_values` (`/usr/bin/plutil -extract <key> raw` for Label, RunAtLoad, KeepAlive, ProcessType == `Interactive`, ExitTimeOut == 60, StandardOutPath and StandardErrorPath == the log path, ProgramArguments.0 == binary path and ProgramArguments has 1 element), `install_sudo_only_after_build` (first `sudo` line number > the `cargo build --release` line number); `install_has_euid_and_tty_guards` (script contains the EUID == 0 refusal and the `[ -t 0 ]` check, both before the build line).
 - [ ] **Steps 2–5:** fail; write files; pass; commit `feat: installer, uninstaller, plist and README`.
 
 ### Task 13: Gate
 
 - [ ] `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100` → all pass locally.
-- [ ] Push the branch; CI on `macos-latest` green (including `os_contract`). If a contract test fails only on the hosted runner because of runner state, stop and report (oxk.32) — do not weaken the test.
+- [ ] Push the feature branch (per the user's execution choice); CI on `macos-latest` green (including `os_contract`). If a contract test fails only on the hosted runner because of runner state, stop and report (oxk.32) — do not weaken the test.
 - [ ] Close the folded-in follow-ups listed above in BEADS.
+- [ ] Hand-off (not run by the agent): tell the user to run `scripts/install.sh` from Terminal and confirm `sudo /usr/local/libexec/fseventsd-watchdog --check` prints `OK` (spec Definition of Done acceptance).
