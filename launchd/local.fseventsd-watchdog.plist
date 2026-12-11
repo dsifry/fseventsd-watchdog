@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchDaemon for fseventsd-watchdog. scripts/install.sh copies this file
+  to /Library/LaunchDaemons/local.fseventsd-watchdog.plist (root:wheel 0644).
+
+  The paths and the label here must match src/config.rs; tests/scripts.rs
+  checks that they do.
+-->
+<plist version="1.0">
+<dict>
+	<!-- The job's name in launchd: system/local.fseventsd-watchdog. -->
+	<key>Label</key>
+	<string>local.fseventsd-watchdog</string>
+
+	<!-- The program, by absolute path, with no arguments. -->
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/libexec/fseventsd-watchdog</string>
+	</array>
+
+	<!-- Start at boot and when the job is loaded; restart it if it exits. -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+
+	<!-- Interactive: launchd does not throttle its CPU or disk use, so it
+	     can still act while the Mac is struggling. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+
+	<!-- Seconds launchd waits after SIGTERM before it kills the job. A
+	     restart of fseventsd that is already under way takes at most 50. -->
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+
+	<!-- launchd opens the log file and connects it to the program's output. -->
+	<key>StandardOutPath</key>
+	<string>/var/log/fseventsd-watchdog.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/log/fseventsd-watchdog.log</string>
+</dict>
+</plist>
