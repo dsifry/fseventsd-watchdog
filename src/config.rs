@@ -98,8 +98,6 @@ pub const SIGTERM_POLL: Duration = Duration::from_millis(250);
 pub const SIGKILL_WAIT: Duration = Duration::from_secs(5);
 /// How often to check whether launchd relaunched fseventsd.
 pub const RELAUNCH_POLL: Duration = Duration::from_secs(1);
-/// How long to wait for the relaunch.
-pub const RELAUNCH_WAIT: Duration = Duration::from_secs(30);
 /// Upper bound on the whole post-SIGTERM part of a restart.
 pub const POST_SIGTERM_BUDGET: Duration = Duration::from_secs(50);
 /// How often to write a status line.

@@ -44,7 +44,6 @@ fn timing_constants() {
     assert_eq!(SIGTERM_POLL, Duration::from_millis(250));
     assert_eq!(SIGKILL_WAIT, Duration::from_secs(5));
     assert_eq!(RELAUNCH_POLL, Duration::from_secs(1));
-    assert_eq!(RELAUNCH_WAIT, Duration::from_secs(30));
     assert_eq!(POST_SIGTERM_BUDGET, Duration::from_secs(50));
     assert_eq!(STATUS_INTERVAL, Duration::from_secs(3600));
     assert_eq!(CHECK_LOG_STALE, Duration::from_secs(7200));
