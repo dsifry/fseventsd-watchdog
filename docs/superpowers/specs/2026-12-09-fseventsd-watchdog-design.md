@@ -245,6 +245,7 @@ exact parsing code (within F5), and the work-unit split.
 - Occurrence 2, round 1 (2026-12-11): 5 of 6 approved; Security rated the 0644 lock file a blocker and Architect rated the same issue minor, so the rule escalated (disputed). The user chose "1A" (revise). Fixed: lock created 0600 with `O_RDWR|O_NOFOLLOW|O_CLOEXEC` plus an `fstat` check (C11); the restart sequence ignores the stop flag after SIGTERM, with a 50 s overall deadline inside `ExitTimeOut`; the startup search runs from the current fseventsd's start, never blocks the normal poll, and retries at most every 10 minutes; `Since` window variant; hitting the output cap is an error.
 
 - Occurrence 2, round 2 (2026-12-11): all six approved (PASS). Folded in from minors: normal-poll window never earlier than the current fseventsd's start; lock check requires mode 0600 and link count 1 and never `chmod`s. Remaining minors are BEADS follow-ups under the epic.
+- Plan review (2026-12-11): repeated identical errors are logged once and then counted in the hourly status line (oxk.35), which refines "every error" in Logging/G4; install.sh also refuses when run as root or without a terminal (F13, oxk.19); a pending warning stays pending until SIGTERM is sent or the target changes.
 
 ## Follow-ups (not in this project)
 
