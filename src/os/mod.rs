@@ -4,6 +4,8 @@
 
 pub mod launchd;
 pub mod logsearch;
+pub mod procs;
+pub mod signals;
 
 /// Sends `sig` to every process in group `pgid`.
 ///

@@ -5,9 +5,10 @@ use fseventsd_watchdog::config::Config;
 use fseventsd_watchdog::config::PRODUCTION;
 use fseventsd_watchdog::os::launchd::RealLaunchd;
 use fseventsd_watchdog::os::logsearch::{RealLogSearch, is_record_header, poll_since};
+use fseventsd_watchdog::os::procs::RealProcs;
 use fseventsd_watchdog::runner;
-use fseventsd_watchdog::traits::{Launchd, LogSearch, Window};
-use fseventsd_watchdog::types::UtcMicros;
+use fseventsd_watchdog::traits::{Launchd, LogSearch, Procs, Window};
+use fseventsd_watchdog::types::{OsError, Pid, UtcMicros};
 use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -24,8 +25,53 @@ fn launchctl_fseventsd_has_pid_and_path() {
         .job(PRODUCTION.fseventsd_label)
         .expect("launchctl print system/com.apple.fseventsd works without root");
     assert!(job.loaded, "fseventsd job is loaded: {job:?}");
-    assert!(job.pid.is_some(), "fseventsd is running: {job:?}");
-    // Task 6 adds: the pid's executable path is PRODUCTION.fseventsd_path.
+    let pid = job.pid.expect("fseventsd is running");
+    assert_eq!(
+        RealProcs.snapshot(pid).exe_path,
+        Ok(PRODUCTION.fseventsd_path.as_bytes().to_vec()),
+        "the launchd pid runs the fseventsd executable"
+    );
+}
+
+/// The pid launchd reports for fseventsd right now.
+fn fseventsd_pid() -> Pid {
+    let stop = AtomicBool::new(false);
+    let launchd = RealLaunchd {
+        cfg: &PRODUCTION,
+        stop: &stop,
+    };
+    launchd
+        .job(PRODUCTION.fseventsd_label)
+        .expect("launchctl print works without root")
+        .pid
+        .expect("fseventsd is running")
+}
+
+/// True when `result` is the "not permitted" error of system call `op`.
+fn is_eperm<T>(result: &Result<T, OsError>, op: &str) -> bool {
+    matches!(result, Err(OsError::Errno { op: o, errno }) if *o == op && *errno == libc::EPERM)
+}
+
+/// F1: the running fseventsd is the executable the watchdog expects.
+/// Its path is readable by anyone; its footprint, start time and uid
+/// are readable only by root, and each fails on its own (oxk.38).
+#[test]
+fn fseventsd_path_matches_f1() {
+    let snap = RealProcs.snapshot(fseventsd_pid());
+    assert_eq!(
+        snap.exe_path,
+        Ok(PRODUCTION.fseventsd_path.as_bytes().to_vec())
+    );
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        assert!(snap.footprint.is_ok(), "{snap:?}");
+        assert!(snap.start.is_ok(), "{snap:?}");
+        assert_eq!(snap.uid, Ok(0));
+    } else {
+        assert!(is_eperm(&snap.footprint, "proc_pid_rusage"), "{snap:?}");
+        assert!(is_eperm(&snap.start, "proc_pidinfo"), "{snap:?}");
+        assert!(is_eperm(&snap.uid, "proc_pidinfo"), "{snap:?}");
+    }
 }
 
 const LOG_TOOL: &str = "/usr/bin/log";
