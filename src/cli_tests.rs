@@ -284,3 +284,45 @@ fn check_reads_present_log_file() {
     assert!(out.contains("watchdog log: newest line"), "{out}");
     assert!(!out.contains("watchdog log: unreadable"), "{out}");
 }
+
+#[test]
+fn daemon_deps_wire_the_stop_flags() {
+    // Builds the adapters only; nothing is run and nothing is signalled.
+    let cfg = test_config(&temp_dir("deps"));
+    let stop = AtomicBool::new(false);
+
+    let deps = daemon_deps(&cfg, &stop, RealClock::new());
+
+    // The loop's launchctl calls are interrupted by the real stop flag.
+    assert!(std::ptr::eq(deps.launchd.stop, &stop));
+    // A restart under way is not: its launchctl calls get the flag
+    // that nothing sets, and never the real one.
+    assert!(std::ptr::eq(deps.restart_launchd.stop, &NEVER_STOP));
+    assert!(!std::ptr::eq(deps.restart_launchd.stop, &stop));
+
+    // Raising the real flag does not raise the other.
+    stop.store(true, Ordering::SeqCst);
+    assert!(deps.launchd.stop.load(Ordering::SeqCst));
+    assert!(!deps.restart_launchd.stop.load(Ordering::SeqCst));
+}
+
+#[test]
+fn nothing_ever_sets_never_stop() {
+    // `NEVER_STOP` is private to cli.rs, so only code there could set
+    // it. It may appear exactly twice: where it is defined and where it
+    // is handed to the restart's launchd.
+    let source = include_str!("cli.rs");
+    let uses: Vec<&str> = source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//") && line.contains("NEVER_STOP"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            "stop: &NEVER_STOP,",
+            "static NEVER_STOP: AtomicBool = AtomicBool::new(false);"
+        ]
+    );
+    assert!(!NEVER_STOP.load(Ordering::SeqCst));
+}

@@ -492,8 +492,9 @@ where
             return;
         }
 
-        // Not yet started: a stop request abandons the attempt. Once
-        // `restart` is called it runs to completion.
+        // Not yet started: a stop request abandons the attempt. `restart`
+        // checks the same flag once more after its first identity check;
+        // once it has sent SIGTERM it runs to completion.
         if self.stopping() {
             return;
         }
@@ -503,6 +504,7 @@ where
             procs: &self.deps.procs,
             signals: &self.deps.signals,
             clock: &self.deps.clock,
+            stop: self.stop,
         };
         let outcome = restart(&ctx, &target, trigger, footprint, &mut self.out);
         if outcome.sent_term() {

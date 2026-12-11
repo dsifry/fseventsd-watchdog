@@ -8,6 +8,8 @@ use crate::tests::fakes::{
 use crate::timefmt::format_rfc3339;
 use crate::traits::{JobState, Snapshot};
 use crate::types::UtcMicros;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Wall-clock time when each test begins.
 const WALL: UtcMicros = UtcMicros(1_800_000_000_000_000);
@@ -50,6 +52,8 @@ struct World {
     procs: FakeProcs,
     signals: FakeSignals,
     log: SharedLog,
+    /// The daemon's stop flag, as `restart` sees it.
+    stop: Rc<AtomicBool>,
 }
 
 impl World {
@@ -66,6 +70,7 @@ impl World {
             procs,
             clock,
             log,
+            stop: Rc::new(AtomicBool::new(false)),
         }
     }
 
@@ -96,6 +101,7 @@ impl World {
             procs: &self.procs,
             signals: &self.signals,
             clock: &self.clock,
+            stop: &self.stop,
         };
         let mut log = self.log.clone();
         restart(&ctx, &self.target(), reason, footprint, &mut log)
@@ -890,6 +896,125 @@ fn stale_launchd_error_is_not_reported_after_a_good_answer() {
 }
 
 // ---------------------------------------------------------------------
+// A stop request (SIGTERM to the watchdog itself)
+// ---------------------------------------------------------------------
+
+#[test]
+fn stop_during_the_first_identity_check_abandons_before_term() {
+    let w = World::new();
+    // Identity would pass, and a restart would relaunch as NEW.
+    w.launchd_says(&[Some(OLD), Some(NEW)]);
+    w.procs.set_alive(pid(OLD), false);
+    // The identity check's launchctl call takes 1 s, and the stop
+    // request arrives while it runs. That launchd ignores the stop
+    // flag, so the call itself finishes normally.
+    w.launchd.set_advance_per_call(secs(1));
+    w.clock.set_stop_at(secs(1), w.stop.clone());
+
+    let outcome = w.restart();
+
+    assert_eq!(outcome, RestartOutcome::Abandoned);
+    assert!(!outcome.sent_term(), "no cooldown, no rate count");
+    assert!(w.stop.load(Ordering::SeqCst), "the stop did arrive");
+    assert_eq!(w.launchd.calls().len(), 1, "only the identity check ran");
+    assert_eq!(w.sent(), vec![], "nothing may be signalled");
+    assert_eq!(w.bodies(), Vec::<String>::new(), "no restart line");
+    assert_eq!(w.procs.is_alive_calls(), 0, "no wait for an exit");
+}
+
+#[test]
+fn stop_set_before_the_call_abandons_before_term() {
+    // The caller checks the flag first, but `restart` does not rely on
+    // that: whenever the flag is up before SIGTERM, nothing is sent.
+    let w = World::new();
+    w.launchd_says(&[Some(OLD), Some(NEW)]);
+    w.procs.set_alive(pid(OLD), false);
+    w.stop.store(true, Ordering::SeqCst);
+
+    assert_eq!(w.restart(), RestartOutcome::Abandoned);
+    assert_eq!(w.sent(), vec![]);
+    assert_eq!(w.bodies(), Vec::<String>::new());
+}
+
+#[test]
+fn stop_with_a_failed_identity_check_still_logs_the_skip() {
+    // A failed identity check is reported as such even when a stop is
+    // pending; either way nothing is signalled.
+    let w = World::new();
+    w.launchd_says(&[Some(NEW)]);
+    w.stop.store(true, Ordering::SeqCst);
+
+    let outcome = w.restart();
+
+    assert!(
+        matches!(
+            outcome,
+            RestartOutcome::Aborted {
+                term_sent: false,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(w.sent(), vec![]);
+    assert_eq!(w.bodies().len(), 1);
+    assert!(w.bodies()[0].starts_with("WARN skip reason=identity "));
+}
+
+#[test]
+fn stop_arriving_with_term_completes_the_sequence() {
+    // The earliest moment a stop can no longer abandon the attempt:
+    // the flag goes up as SIGTERM goes out.
+    let w = World::new();
+    w.launchd_says(&[Some(OLD), None, Some(NEW)]);
+    w.procs.set_alive_after(2, pid(OLD), false);
+    w.signals.raise_on_send(w.stop.clone());
+
+    let outcome = w.restart();
+
+    assert!(w.stop.load(Ordering::SeqCst), "the stop did arrive");
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(NEW),
+            after: ms(1500)
+        }
+    );
+    assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(w.bodies().len(), 2, "restart, then restarted");
+}
+
+#[test]
+fn stop_after_term_completes_the_sequence() {
+    let w = World::new();
+    w.launchd_says(&[Some(OLD), None, Some(NEW)]);
+    // Alive at 0 ms and 250 ms after SIGTERM, gone at 500 ms.
+    w.procs.set_alive_after(2, pid(OLD), false);
+    // The stop request arrives 250 ms after SIGTERM.
+    w.clock.set_stop_at(ms(250), w.stop.clone());
+
+    let outcome = w.restart();
+
+    assert!(w.stop.load(Ordering::SeqCst), "the stop did arrive");
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(NEW),
+            after: ms(1500)
+        }
+    );
+    assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(
+        w.bodies(),
+        vec![
+            RESTART_LINE,
+            "INFO restarted new_pid=5678 after_ms=1500 sigkill=false"
+        ]
+    );
+    assert_eq!(w.clock.interruptible_sleeps(), 0);
+}
+
+// ---------------------------------------------------------------------
 // RestartOutcome
 // ---------------------------------------------------------------------
 
@@ -910,4 +1035,5 @@ fn sent_term_for_each_outcome() {
     assert!(RestartOutcome::SignalFailed(errno("kill", libc::EPERM)).sent_term());
     assert!(aborted(true).sent_term());
     assert!(!aborted(false).sent_term());
+    assert!(!RestartOutcome::Abandoned.sent_term());
 }

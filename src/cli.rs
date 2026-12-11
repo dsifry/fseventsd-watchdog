@@ -143,10 +143,22 @@ fn run_daemon(cfg: &Config, stop: &AtomicBool, mut out: &mut dyn Write) -> i32 {
         }
     };
 
-    let deps = Deps {
+    // The same flag stops the loop and, through the watchdog, tells a
+    // restart that has not yet sent SIGTERM to give up.
+    Watchdog::new(cfg, daemon_deps(cfg, stop, clock), stop, out).run()
+}
+
+/// The daemon's real adapters.
+type DaemonDeps<'a> =
+    Deps<RealLaunchd<'a>, RealLaunchd<'a>, RealProcs, RealSignals, RealLogSearch<'a>, RealClock>;
+
+/// Builds the daemon's adapters. `stop` is the real stop flag.
+fn daemon_deps<'a>(cfg: &'a Config, stop: &'a AtomicBool, clock: RealClock) -> DaemonDeps<'a> {
+    Deps {
         launchd: RealLaunchd { cfg, stop },
-        // A restart already under way must not be cut short by SIGTERM,
-        // so its launchctl calls get a stop flag that is never set.
+        // A restart that has sent SIGTERM must not be cut short by a
+        // stop request, so its launchctl calls get a stop flag that is
+        // never set.
         restart_launchd: RealLaunchd {
             cfg,
             stop: &NEVER_STOP,
@@ -159,8 +171,7 @@ fn run_daemon(cfg: &Config, stop: &AtomicBool, mut out: &mut dyn Write) -> i32 {
             image: cfg.fseventsd_image,
         },
         clock,
-    };
-    Watchdog::new(cfg, deps, stop, out).run()
+    }
 }
 
 /// A stop flag nothing ever sets.

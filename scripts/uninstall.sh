@@ -31,6 +31,10 @@ readonly LOG_FILE="/var/log/fseventsd-watchdog.log"
 # (ExitTimeOut in the plist) before killing it.
 readonly UNLOAD_WAIT_SECONDS=70
 
+# The exit status of "launchctl print" for a job launchd does not know.
+# (For a loaded job it is 0.)
+readonly LAUNCHCTL_NO_SUCH_JOB=113
+
 # Prints a step heading.
 step() {
   printf '\n==> %s\n' "${1}"
@@ -42,23 +46,67 @@ die() {
   exit 1
 }
 
-# True while launchd knows the watchdog job. Needs no root.
-job_loaded() {
-  /bin/launchctl print "system/${LABEL}" >/dev/null 2>&1
+# What launchd last said about the watchdog job; query_job sets both.
+# job_state is "loaded", "absent" (launchd does not know the job), or
+# "unknown" (launchctl failed in some other way, so there is no answer).
+# launchctl_status is the exit status launchctl gave.
+job_state="unknown"
+launchctl_status=0
+
+# Asks launchd about the watchdog job. Needs no root. Only status 0
+# means loaded and only status 113 means absent. Any other status is no
+# answer at all, and is never taken for "absent": the job may well be
+# loaded. Callers read job_state; this function itself always succeeds.
+query_job() {
+  job_state="unknown"
+  launchctl_status=0
+  /bin/launchctl print "system/${LABEL}" >/dev/null 2>&1 || launchctl_status="$?"
+  case "${launchctl_status}" in
+    0) job_state="loaded" ;;
+    "${LAUNCHCTL_NO_SUCH_JOB}") job_state="absent" ;;
+    *) job_state="unknown" ;;
+  esac
 }
 
-# Waits until launchd no longer knows the job. Fails if it still does
-# after UNLOAD_WAIT_SECONDS.
+# True if launchd has the job loaded, false if launchd does not know
+# it. Stops the script if launchd gave no clear answer. The argument is
+# a sentence for that error, saying what has and has not been changed.
+job_loaded_or_die() {
+  query_job
+  case "${job_state}" in
+    loaded) return 0 ;;
+    absent) return 1 ;;
+  esac
+  die "cannot tell whether the watchdog is loaded: /bin/launchctl print system/${LABEL} failed with status ${launchctl_status} (0 means loaded, ${LAUNCHCTL_NO_SUCH_JOB} means not loaded). ${1} Run this again."
+}
+
+# Waits until launchd says it does not know the job. While the job is
+# loaded, or launchd gives no clear answer, it asks again once a second.
+# Fails if launchd has not said so after UNLOAD_WAIT_SECONDS; job_state
+# then holds the last answer.
 wait_until_unloaded() {
   local tries="${UNLOAD_WAIT_SECONDS}"
-  while job_loaded; do
+  while :; do
+    query_job
+    if [ "${job_state}" = "absent" ]; then
+      return 0
+    fi
     if [ "${tries}" -le 0 ]; then
       return 1
     fi
     tries="$((tries - 1))"
     /bin/sleep 1
   done
-  return 0
+}
+
+# Stops the script after wait_until_unloaded gave up, and says why: the
+# job is still loaded, or launchd never gave a clear answer. The
+# argument says what was left alone.
+die_not_unloaded() {
+  if [ "${job_state}" = "loaded" ]; then
+    die "the watchdog is still loaded after ${UNLOAD_WAIT_SECONDS} s; ${1}"
+  fi
+  die "cannot tell whether the watchdog has stopped: after ${UNLOAD_WAIT_SECONDS} s /bin/launchctl print system/${LABEL} still fails with status ${launchctl_status} (0 means loaded, ${LAUNCHCTL_NO_SUCH_JOB} means not loaded); ${1}. Run this again."
 }
 
 # True if something exists at the path, including a dangling symlink.
@@ -82,16 +130,16 @@ root_path_exists() {
 
 removed=0
 
-if job_loaded; then
+if job_loaded_or_die "Nothing was changed."; then
   step "Stopping the watchdog (sudo /bin/launchctl bootout, by plist path)"
   if [ -f "${PLIST_DST}" ]; then
     /usr/bin/sudo /bin/launchctl bootout system "${PLIST_DST}" || true
   fi
-  if job_loaded; then
+  if job_loaded_or_die "The watchdog may have been stopped just now; no files were removed."; then
     step "It is still loaded; stopping it by label (system/${LABEL})"
     /usr/bin/sudo /bin/launchctl bootout "system/${LABEL}" || true
   fi
-  wait_until_unloaded || die "the watchdog is still loaded after ${UNLOAD_WAIT_SECONDS} s; no files were removed"
+  wait_until_unloaded || die_not_unloaded "no files were removed"
   removed=1
 fi
 

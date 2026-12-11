@@ -5,6 +5,11 @@
 //! `bash -n` whether the scripts parse, and ask `plutil` (and
 //! `shellcheck`, when it is installed) to check them. They never run
 //! the scripts, `sudo` or `launchctl`.
+//!
+//! A few tests do run shell code: the scripts' small functions that ask
+//! launchd whether the job is loaded, copied out of the script with
+//! `/bin/launchctl` and `/bin/sleep` replaced by fakes (see
+//! `run_job_functions`, which refuses to run anything else).
 
 use fseventsd_watchdog::config::PRODUCTION;
 use std::os::unix::fs::PermissionsExt;
@@ -650,10 +655,15 @@ fn install_marks_the_change_before_stopping_the_old_job() {
 
     // The exit handler asks launchd, and says what is true either way.
     let body = function_body(&install, "on_exit");
-    let asked = body.find("if job_loaded; then").expect("asks launchd");
-    let otherwise = body[asked..].find("else").expect("else") + asked;
-    let loaded = &body[asked..otherwise];
-    let unloaded = &body[otherwise..];
+    // (Three answers: see `install_exit_handler_never_guesses_and_never_dies`
+    // for the third, "could not tell".)
+    let asked = body.find("    query_job\n").expect("asks launchd");
+    let if_loaded = body[asked..].find("      loaded)").expect("loaded") + asked;
+    let if_absent = body[if_loaded..].find("      absent)").expect("absent") + if_loaded;
+    let otherwise = body[if_absent..].find("      *)").expect("unknown") + if_absent;
+    let loaded = &body[if_loaded..if_absent];
+    let unloaded = &body[if_absent..otherwise];
+    assert!(!body[otherwise..].contains("NOT running"), "{body}");
     assert!(
         loaded.contains("still has a watchdog job loaded"),
         "{loaded}"
@@ -1010,7 +1020,7 @@ fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
     let exists = lines_with(&uninstall, "if path_exists \"${path}\"; then");
     assert_eq!(exists.len(), 2, "once before removing, once to verify");
     assert!(exists[0] < removal && removal < exists[1]);
-    let loaded = lines_with(&uninstall, "if job_loaded; then");
+    let loaded = lines_with(&uninstall, "if job_loaded_or_die \"");
     assert!(!loaded.is_empty() && loaded[0] < by_path);
     // It verifies the result instead of assuming it.
     let still = only_line(&uninstall, "die \"${path} is still there\"");
@@ -1156,4 +1166,474 @@ fn readme_covers_the_required_items() {
         assert!(readme.contains(needle), "README must mention `{needle}`");
     }
     assert!(readme.contains(&plist_path()));
+}
+
+// ---- Is the job loaded? Three answers, not two ------------------------
+//
+// `launchctl print system/<label>` exits 0 for a loaded job and 113 for
+// a label launchd does not know. Any other status is a failure of the
+// question itself, and must never be read as "not loaded": the scripts
+// would then replace or remove the files of a job that is still loaded.
+
+/// The scripts' functions that ask launchd about the job, in the order
+/// they are defined. Only these (plus the installer's `on_exit`) are
+/// ever run by a test.
+const JOB_FUNCTIONS: &[&str] = &[
+    "die",
+    "query_job",
+    "job_loaded_or_die",
+    "wait_until_unloaded",
+    "die_not_unloaded",
+];
+
+/// Statuses `launchctl print` could give other than 0 (loaded) and 113
+/// (no such job): ordinary failures, the neighbours of 113, "cannot
+/// run", and "killed by a signal".
+const UNCLEAR_STATUSES: &[u8] = &[1, 2, 3, 5, 37, 64, 112, 114, 125, 126, 127, 137, 143, 255];
+
+/// The shell function `name` as the script has it, whole: from the
+/// line that is exactly `name() {` to the closing `}` in the first
+/// column.
+fn function_text(script: &str, name: &str) -> String {
+    let opening = format!("{name}() {{");
+    let starts: Vec<usize> = script
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| *line == opening)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(starts.len(), 1, "expected exactly one `{opening}` line");
+    let body: Vec<&str> = script
+        .lines()
+        .skip(starts[0] + 1)
+        .take_while(|line| *line != "}")
+        .collect();
+    format!("{opening}\n{}\n}}\n", body.join("\n"))
+}
+
+/// What a `run_job_functions` shell did.
+#[derive(Debug)]
+struct ShellRun {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+/// Runs `tail` in a fresh bash that has the script's job functions
+/// (and `extra` ones) defined, with `/bin/launchctl` replaced by a fake
+/// that exits with `statuses` in turn (the last repeating) and
+/// `/bin/sleep` by a counter. The fake counts its calls in `calls`, the
+/// sleeps are counted in `sleeps`.
+///
+/// Panics instead of running if anything but shell builtins, the fakes
+/// and the copied functions would run.
+fn run_job_functions(relative: &str, extra: &[&str], statuses: &[u8], tail: &str) -> ShellRun {
+    let script = read(relative);
+    let mut copied = String::new();
+    for exact in ["job_state=\"unknown\"", "launchctl_status=0"] {
+        let found = script.lines().filter(|line| *line == exact).count();
+        assert_eq!(found, 1, "{relative}: one top-level `{exact}` line");
+        copied += &format!("{exact}\n");
+    }
+    let no_such_job = only_line(&script, "readonly LAUNCHCTL_NO_SUCH_JOB=");
+    copied += script.lines().nth(no_such_job - 1).unwrap();
+    copied += "\n";
+    for name in JOB_FUNCTIONS.iter().chain(extra) {
+        copied += &function_text(&script, name);
+    }
+    let copied = copied
+        .replace("/bin/launchctl", "fake_launchctl")
+        .replace("/bin/sleep", "fake_sleep");
+    for line in copied.lines() {
+        let code = code_of(line).replace(">/dev/null", "");
+        assert!(
+            !code.contains('/') && !code.contains("sudo"),
+            "{relative}: refusing to run `{line}`"
+        );
+    }
+
+    let statuses: Vec<String> = statuses.iter().map(u8::to_string).collect();
+    let program = format!(
+        r#"set -euo pipefail
+readonly LABEL="test.label"
+readonly UNLOAD_WAIT_SECONDS=3
+readonly BIN_DST="/nonexistent/fseventsd-watchdog"
+statuses=({statuses})
+calls=0
+sleeps=0
+fake_launchctl() {{
+  if [ "$#" -ne 2 ] || [ "${{1}}" != "print" ] || [ "${{2}}" != "system/test.label" ]; then
+    exit 97
+  fi
+  local i="${{calls}}"
+  calls="$((calls + 1))"
+  if [ "${{i}}" -ge "${{#statuses[@]}}" ]; then
+    i="$((${{#statuses[@]}} - 1))"
+  fi
+  return "${{statuses[${{i}}]}}"
+}}
+fake_sleep() {{
+  sleeps="$((sleeps + 1))"
+}}
+{copied}
+{tail}
+"#,
+        statuses = statuses.join(" ")
+    );
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&program)
+        .env_clear()
+        .output()
+        .expect("run bash");
+    ShellRun {
+        code: out.status.code(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn job_query_has_three_answers() {
+    for script in [INSTALL, UNINSTALL] {
+        let show = "query_job\nprintf '%s %s\\n' \"${job_state}\" \"${launchctl_status}\"";
+        let run = run_job_functions(script, &[], &[0], show);
+        assert_eq!(run.out, "loaded 0\n", "{script}: {run:?}");
+        let run = run_job_functions(script, &[], &[113], show);
+        assert_eq!(run.out, "absent 113\n", "{script}: {run:?}");
+        for &status in UNCLEAR_STATUSES {
+            let run = run_job_functions(script, &[], &[status], show);
+            assert_eq!(run.out, format!("unknown {status}\n"), "{script}: {run:?}");
+            assert_eq!(run.code, Some(0), "{script}: asking never ends the script");
+        }
+        // An earlier answer never stands in for a failed question.
+        let twice = format!("query_job\n{show}");
+        for first in [0, 113] {
+            let run = run_job_functions(script, &[], &[first, 5], &twice);
+            assert_eq!(run.out, "unknown 5\n", "{script}: {run:?}");
+        }
+    }
+}
+
+#[test]
+fn only_one_place_asks_launchd_and_only_one_decides() {
+    for name in [INSTALL, UNINSTALL] {
+        let script = read(name);
+        // The one `launchctl print`, inside `query_job`, keeping its
+        // exit status.
+        let asks = code_lines_with(&script, "launchctl print");
+        assert_eq!(asks.len(), 1, "{name}");
+        let ask =
+            "  /bin/launchctl print \"system/${LABEL}\" >/dev/null 2>&1 || launchctl_status=\"$?\"";
+        assert_eq!(script.lines().nth(asks[0] - 1), Some(ask), "{name}");
+        let body = function_body(&script, "query_job");
+        assert!(body.contains(ask), "{name}");
+        // Exactly one line can say "loaded" and one "absent", each for
+        // one exact status; everything else is "unknown".
+        only_line(&script, "readonly LAUNCHCTL_NO_SUCH_JOB=113");
+        let loaded = only_line(&script, "job_state=\"loaded\"");
+        let absent = only_line(&script, "job_state=\"absent\"");
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(
+            lines[loaded - 1],
+            "    0) job_state=\"loaded\" ;;",
+            "{name}"
+        );
+        assert_eq!(
+            lines[absent - 1],
+            "    \"${LAUNCHCTL_NO_SUCH_JOB}\") job_state=\"absent\" ;;",
+            "{name}"
+        );
+        assert_eq!(lines[absent], "    *) job_state=\"unknown\" ;;", "{name}");
+        assert!(body.contains(lines[loaded - 1]) && body.contains(lines[absent - 1]));
+
+        // The old yes/no question is gone, and nothing uses the exit
+        // status of `query_job` as an answer: every call is a plain
+        // statement, followed by a look at `job_state`.
+        assert!(!script.contains("job_loaded;"), "{name}");
+        assert!(!script.contains("job_loaded()"), "{name}");
+        let callers: &[&str] = if name == INSTALL {
+            &["job_loaded_or_die", "wait_until_unloaded", "on_exit"]
+        } else {
+            &["job_loaded_or_die", "wait_until_unloaded"]
+        };
+        let calls: Vec<usize> = lines_with(&script, "query_job")
+            .into_iter()
+            .filter(|&n| lines[n - 1] != "query_job() {")
+            .collect();
+        assert_eq!(calls.len(), callers.len(), "{name}: {calls:?}");
+        for (call, caller) in calls.iter().zip(callers) {
+            assert_eq!(lines[call - 1].trim(), "query_job", "{name}:{call}");
+            let body = function_body(&script, caller);
+            assert!(body.contains("query_job\n"), "{name}: {caller}");
+        }
+        // `job_state` is read only by those callers and by the message
+        // for a wait that gave up; the main flow never reads it.
+        for n in lines_with(&script, "${job_state}") {
+            let inside = callers
+                .iter()
+                .chain(&["die_not_unloaded"])
+                .any(|f| function_body(&script, f).contains(lines[n - 1]));
+            assert!(inside, "{name}:{n} reads job_state outside the helpers");
+        }
+    }
+}
+
+#[test]
+fn main_flow_stops_when_launchd_gives_no_clear_answer() {
+    let branch = "if job_loaded_or_die \"x\"; then echo yes; else echo no; fi\necho after";
+    for script in [INSTALL, UNINSTALL] {
+        let run = run_job_functions(script, &[], &[0], branch);
+        assert_eq!((run.code, run.out.as_str()), (Some(0), "yes\nafter\n"));
+        let run = run_job_functions(script, &[], &[113], branch);
+        assert_eq!((run.code, run.out.as_str()), (Some(0), "no\nafter\n"));
+        for &status in UNCLEAR_STATUSES {
+            let tail = branch.replace("\"x\"", "\"Nothing was changed.\"");
+            let run = run_job_functions(script, &[], &[status], &tail);
+            assert_eq!(run.code, Some(1), "{script}: {run:?}");
+            assert_eq!(run.out, "", "{script}: neither branch may run: {run:?}");
+            assert_eq!(
+                run.err,
+                format!(
+                    "ERROR: cannot tell whether the watchdog is loaded: \
+                     /bin/launchctl print system/test.label failed with status {status} \
+                     (0 means loaded, 113 means not loaded). Nothing was changed. \
+                     Run this again.\n"
+                )
+                .replace("/bin/launchctl", "fake_launchctl"),
+                "{script}"
+            );
+        }
+    }
+}
+
+/// The lines of the main flow (not inside a function, not a comment)
+/// that ask whether the job is loaded.
+fn main_flow_questions(script: &str) -> Vec<usize> {
+    lines_with(script, "job_loaded_or_die")
+        .into_iter()
+        .filter(|&n| !script.lines().nth(n - 1).unwrap().ends_with("() {"))
+        .collect()
+}
+
+#[test]
+fn install_main_flow_asks_through_the_fail_closed_helper() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let asks = main_flow_questions(&install);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        lines[asks[0] - 1],
+        "if job_loaded_or_die \"The installed watchdog was not stopped and no files were replaced.\"; then"
+    );
+    assert_eq!(
+        lines[asks[1] - 1],
+        "  if job_loaded_or_die \"The installed watchdog may have been stopped just now; no files were replaced.\"; then"
+    );
+    // Both come before anything is replaced; the first before any
+    // bootout, the second between the two bootouts.
+    let by_path = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    let by_label = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout \"system/${LABEL}\"",
+    );
+    let wait = only_line(
+        &install,
+        "  wait_until_unloaded || die_not_unloaded \"no files were replaced\"",
+    );
+    let first_copy = only_line(
+        &install,
+        "/usr/bin/sudo /bin/rm -f \"${BIN_TMP}\" \"${PLIST_TMP}\"",
+    );
+    assert!(asks[0] < by_path && by_path < asks[1] && asks[1] < by_label);
+    assert!(by_label < wait && wait < first_copy);
+    // What the first message says is true: no root command between
+    // `changing=1` and the question.
+    let changing = only_line(&install, "changing=1");
+    assert_eq!(asks[0], changing + 1);
+}
+
+#[test]
+fn uninstall_main_flow_asks_through_the_fail_closed_helper() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let asks = main_flow_questions(&uninstall);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        lines[asks[0] - 1],
+        "if job_loaded_or_die \"Nothing was changed.\"; then"
+    );
+    assert_eq!(
+        lines[asks[1] - 1],
+        "  if job_loaded_or_die \"The watchdog may have been stopped just now; no files were removed.\"; then"
+    );
+    let by_path = only_line(
+        &uninstall,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    let by_label = only_line(
+        &uninstall,
+        "/usr/bin/sudo /bin/launchctl bootout \"system/${LABEL}\"",
+    );
+    let wait = only_line(
+        &uninstall,
+        "  wait_until_unloaded || die_not_unloaded \"no files were removed\"",
+    );
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    assert!(asks[0] < by_path && by_path < asks[1] && asks[1] < by_label);
+    assert!(by_label < wait && wait < removal);
+    // "Nothing was changed" is true: the first question is the first
+    // thing the main flow does after `removed=0`, before any root
+    // command runs.
+    let start = only_line(&uninstall, "removed=0");
+    let between: Vec<&str> = lines[start..asks[0] - 1]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(between, Vec::<&str>::new());
+    let first_sudo_run = code_lines_with(&uninstall, "/usr/bin/sudo ")
+        .into_iter()
+        .find(|&n| n > start)
+        .expect("a sudo line in the main flow");
+    assert!(asks[0] < first_sudo_run);
+}
+
+#[test]
+fn waiting_for_the_job_to_go_never_takes_a_failure_for_gone() {
+    let wait = "if wait_until_unloaded; then echo gone; else echo \"gave up ${job_state}\"; fi\n\
+                echo \"calls=${calls} sleeps=${sleeps}\"";
+    for script in [INSTALL, UNINSTALL] {
+        // Loaded, loaded, then launchd no longer knows it.
+        let run = run_job_functions(script, &[], &[0, 0, 113], wait);
+        assert_eq!(run.out, "gone\ncalls=3 sleeps=2\n", "{script}: {run:?}");
+        // Already gone: no waiting.
+        let run = run_job_functions(script, &[], &[113], wait);
+        assert_eq!(run.out, "gone\ncalls=1 sleeps=0\n", "{script}: {run:?}");
+        for &status in UNCLEAR_STATUSES {
+            // A failed question is asked again, not taken for "gone".
+            let run = run_job_functions(script, &[], &[status, 0, status, 113], wait);
+            assert_eq!(run.out, "gone\ncalls=4 sleeps=3\n", "{script}: {run:?}");
+            // And if it keeps failing, the wait gives up within its
+            // bound (UNLOAD_WAIT_SECONDS is 3 here).
+            let run = run_job_functions(script, &[], &[status], wait);
+            assert_eq!(
+                run.out, "gave up unknown\ncalls=4 sleeps=3\n",
+                "{script}: {run:?}"
+            );
+        }
+        let run = run_job_functions(script, &[], &[0], wait);
+        assert_eq!(run.out, "gave up loaded\ncalls=4 sleeps=3\n", "{script}");
+    }
+}
+
+#[test]
+fn a_wait_that_gave_up_says_which_way_and_stops() {
+    for (script, unchanged) in [
+        (INSTALL, "no files were replaced"),
+        (UNINSTALL, "no files were removed"),
+    ] {
+        let tail = format!("wait_until_unloaded || die_not_unloaded \"{unchanged}\"\necho after");
+        let run = run_job_functions(script, &[], &[0], &tail);
+        assert_eq!((run.code, run.out.as_str()), (Some(1), ""), "{script}");
+        assert_eq!(
+            run.err,
+            format!("ERROR: the watchdog is still loaded after 3 s; {unchanged}\n"),
+            "{script}"
+        );
+        let run = run_job_functions(script, &[], &[0, 71], &tail);
+        assert_eq!((run.code, run.out.as_str()), (Some(1), ""), "{script}");
+        assert_eq!(
+            run.err,
+            format!(
+                "ERROR: cannot tell whether the watchdog has stopped: after 3 s \
+                 fake_launchctl print system/test.label still fails with status 71 \
+                 (0 means loaded, 113 means not loaded); {unchanged}. Run this again.\n"
+            ),
+            "{script}"
+        );
+        let run = run_job_functions(script, &[], &[5, 113], &tail);
+        assert_eq!(
+            (run.code, run.out.as_str()),
+            (Some(0), "after\n"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn install_exit_handler_never_guesses_and_never_dies() {
+    let install = read(INSTALL);
+    // Static: inside the handler there is no second `die` or `exit`,
+    // and it does not use the helper that can die.
+    let body = function_body(&install, "on_exit");
+    for line in body.lines() {
+        let code = code_of(line);
+        assert!(!code.contains("die"), "{line}");
+        assert!(!code.contains("exit"), "{line}");
+        assert!(!code.contains("job_loaded_or_die"), "{line}");
+    }
+
+    // Run it as the trap would: the script is ending with status 3,
+    // part-way through the change.
+    let tail = "changing=1\nfail() { return 3; }\nfail || on_exit\necho \"after $?\"";
+    let run = run_job_functions(INSTALL, &["on_exit"], &[0], tail);
+    assert_eq!((run.code, run.out.as_str()), (Some(0), "after 0\n"));
+    assert!(run.err.contains("launchd still has a watchdog job loaded"));
+    assert!(!run.err.contains("NOT running"), "{}", run.err);
+
+    let run = run_job_functions(INSTALL, &["on_exit"], &[113], tail);
+    assert_eq!((run.code, run.out.as_str()), (Some(0), "after 0\n"));
+    assert_eq!(
+        run.err,
+        "\nThe watchdog is NOT running.\nFix the problem above and run ./scripts/install.sh again.\n"
+    );
+
+    for &status in UNCLEAR_STATUSES {
+        let run = run_job_functions(INSTALL, &["on_exit"], &[status], tail);
+        assert_eq!(
+            (run.code, run.out.as_str()),
+            (Some(0), "after 0\n"),
+            "the handler must return, not die: {run:?}"
+        );
+        assert_eq!(
+            run.err,
+            format!(
+                "\nThe install did not finish, and it could not tell whether a watchdog is running\n\
+                 (fake_launchctl print system/test.label failed with status {status}).\n\
+                 To find out, run: sudo /nonexistent/fseventsd-watchdog --check\n\
+                 To finish the install, run ./scripts/install.sh again.\n"
+            )
+        );
+    }
+
+    // Outside the change, or on success, it says nothing and asks nothing.
+    for quiet in [
+        "changing=0\nfail() { return 3; }\nfail || on_exit\necho \"calls=${calls}\"",
+        "changing=1\ntrue\non_exit\necho \"calls=${calls}\"",
+    ] {
+        let run = run_job_functions(INSTALL, &["on_exit"], &[5], quiet);
+        assert_eq!((run.out.as_str(), run.err.as_str()), ("calls=0\n", ""));
+    }
+}
+
+#[test]
+fn the_job_function_harness_refuses_real_commands() {
+    // The guard in `run_job_functions`: a copied line that would run a
+    // real program is refused. (`code_of` is what it relies on.)
+    for line in [
+        "  /usr/bin/sudo /bin/rm -f x",
+        "  x=\"$(/bin/ls)\"",
+        "  sudo true",
+    ] {
+        let code = code_of(line).replace(">/dev/null", "");
+        assert!(code.contains('/') || code.contains("sudo"), "{line}");
+    }
+    let harmless =
+        code_of("  fake_launchctl print \"system/${LABEL}\" >/dev/null 2>&1 || s=\"$?\"")
+            .replace(">/dev/null", "");
+    assert!(!harmless.contains('/') && !harmless.contains("sudo"));
 }

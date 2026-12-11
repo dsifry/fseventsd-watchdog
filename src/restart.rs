@@ -4,14 +4,16 @@
 //!
 //! 1. Check identity. On any doubt: log `skip reason=identity`, signal
 //!    nothing.
-//! 2. Log `restart`, then send SIGTERM.
-//! 3. Wait up to 10 s for that same process to exit.
-//! 4. Still running? Check identity again, send SIGKILL, wait up to 5 s.
-//! 5. Ask launchd once a second for a new pid, within 50 s of SIGTERM.
+//! 2. Has the watchdog been asked to stop? Then give up: log nothing,
+//!    signal nothing.
+//! 3. Log `restart`, then send SIGTERM.
+//! 4. Wait up to 10 s for that same process to exit.
+//! 5. Still running? Check identity again, send SIGKILL, wait up to 5 s.
+//! 6. Ask launchd once a second for a new pid, within 50 s of SIGTERM.
 //!
 //! After SIGTERM the sequence always runs to the end: it only uses the
-//! clock's non-interruptible sleep, and the caller passes a `Launchd`
-//! that ignores the stop flag.
+//! clock's non-interruptible sleep, the caller passes a `Launchd` that
+//! ignores the stop flag, and the stop flag is not read again.
 
 use crate::config::{
     Config, POST_SIGTERM_BUDGET, RELAUNCH_POLL, SIGKILL_WAIT, SIGTERM_POLL, SIGTERM_WAIT,
@@ -20,6 +22,7 @@ use crate::logline::{Event, Level, LogLine, write_line};
 use crate::traits::{Clock, Launchd, Procs, Signals};
 use crate::types::{OsError, Pid, Sig, Target};
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -59,6 +62,9 @@ pub enum RestartOutcome {
     },
     /// Sending SIGTERM or SIGKILL failed.
     SignalFailed(OsError),
+    /// The watchdog was asked to stop before SIGTERM was sent, so the
+    /// attempt was dropped: nothing was signalled and nothing logged.
+    Abandoned,
 }
 
 impl RestartOutcome {
@@ -71,6 +77,7 @@ impl RestartOutcome {
             | RestartOutcome::NotBack
             | RestartOutcome::SignalFailed(_) => true,
             RestartOutcome::Aborted { term_sent, .. } => *term_sent,
+            RestartOutcome::Abandoned => false,
         }
     }
 }
@@ -172,6 +179,11 @@ pub struct RestartCtx<'a, L: Launchd, P: Procs, S: Signals, C: Clock> {
     pub signals: &'a S,
     /// Time and sleeping.
     pub clock: &'a C,
+    /// The daemon's real stop flag (raised on SIGTERM), not the
+    /// never-set one behind `launchd`. Read once, right after the first
+    /// identity check: if it is raised by then, nothing is signalled.
+    /// After SIGTERM it is not read again.
+    pub stop: &'a AtomicBool,
 }
 
 /// Restarts the fseventsd instance `t`, if it is still the one launchd
@@ -189,6 +201,15 @@ pub fn restart<L: Launchd, P: Procs, S: Signals, C: Clock>(
 ) -> RestartOutcome {
     if let Err(why) = verify_identity(ctx.cfg, ctx.launchd, ctx.procs, t) {
         return abort(ctx, log, why, false);
+    }
+
+    // The identity check can take as long as one `launchctl` call, and
+    // a stop request does not interrupt it. If one arrived before or
+    // during it, SIGTERM has not been sent, so the attempt is dropped
+    // here: no `restart` line, no signal. This is the last point at
+    // which a stop request is honoured.
+    if ctx.stop.load(Ordering::SeqCst) {
+        return RestartOutcome::Abandoned;
     }
 
     let line = LogLine::new(ctx.clock.wall(), Level::Info, Event::Restart)

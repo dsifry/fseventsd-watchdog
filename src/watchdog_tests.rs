@@ -1134,3 +1134,29 @@ fn stop_during_restart_completes_sequence() {
     assert_eq!(events.last().unwrap(), "INFO stop");
     assert_eq!(w.launchd.calls().len(), 1, "no tick after the stop");
 }
+
+#[test]
+fn stop_during_identity_check_abandons_the_restart() {
+    let w = World::new();
+    w.warning(OLD as u32, plus(WALL, -10));
+    // The restart's first launchctl call takes 1 s and ignores the stop
+    // flag (as in production); the stop request arrives while it runs.
+    w.restart_launchd.set_advance_per_call(secs(1));
+    w.clock.set_stop_at(secs(1), w.stop.clone());
+    let mut wd = w.watchdog();
+
+    assert_eq!(wd.run(), 0);
+
+    assert_eq!(
+        w.restart_launchd.calls().len(),
+        1,
+        "the restart had begun: its identity check ran, and nothing after it"
+    );
+    assert_eq!(w.terms(), vec![], "fseventsd must not be signalled");
+    assert_eq!(w.count_prefix("INFO restart "), 0, "{:?}", w.events());
+    let events = w.events();
+    assert_eq!(events.len(), 2, "start and stop only: {events:?}");
+    assert!(events[0].starts_with("INFO start "), "{events:?}");
+    assert_eq!(events[1], "INFO stop");
+    assert_eq!(w.launchd.calls().len(), 1, "no tick after the stop");
+}

@@ -413,6 +413,8 @@ pub struct SentSignal {
 struct SignalsState {
     sent: Vec<SentSignal>,
     failures: Vec<(Sig, OsError)>,
+    /// Raised by every `send`, once it has been recorded.
+    raise_on_send: Option<Rc<AtomicBool>>,
 }
 
 /// Records signals instead of sending them. Nothing is ever delivered.
@@ -440,6 +442,12 @@ impl FakeSignals {
         self.state.borrow_mut().failures.push((sig, error));
     }
 
+    /// Raises `flag` during every later `send`: a stop request that
+    /// arrives at the very moment a signal goes out.
+    pub fn raise_on_send(&self, flag: Rc<AtomicBool>) {
+        self.state.borrow_mut().raise_on_send = Some(flag);
+    }
+
     /// Every send attempted so far, in order.
     pub fn sent(&self) -> Vec<SentSignal> {
         self.state.borrow().sent.clone()
@@ -460,6 +468,9 @@ impl Signals for FakeSignals {
             at: self.clock.monotonic(),
             log_before: self.log.lines(),
         });
+        if let Some(flag) = &state.raise_on_send {
+            flag.store(true, Ordering::SeqCst);
+        }
         match state.failures.iter().find(|(failing, _)| *failing == sig) {
             Some((_, error)) => Err(error.clone()),
             None => Ok(()),
@@ -746,6 +757,20 @@ mod self_tests {
         let first = &signals.sent()[0];
         assert_eq!(first.at, Duration::from_secs(3));
         assert_eq!(first.log_before, vec!["first"]);
+    }
+
+    #[test]
+    fn signals_raise_a_flag_on_send_when_asked() {
+        let clock = FakeClock::new(WALL);
+        let signals = FakeSignals::new(clock, SharedLog::new());
+        let flag = Rc::new(AtomicBool::new(false));
+        assert_eq!(signals.send(pid(9), Sig::Term), Ok(()));
+        assert!(!flag.load(Ordering::SeqCst), "not asked yet");
+
+        signals.raise_on_send(flag.clone());
+        assert!(!flag.load(Ordering::SeqCst), "only a send raises it");
+        assert_eq!(signals.send(pid(9), Sig::Term), Ok(()));
+        assert!(flag.load(Ordering::SeqCst));
     }
 
     #[test]
