@@ -60,6 +60,11 @@ how metaswarm handles a Rust project (TDD, 100% coverage gate, reviews).
 - F6. Hixie (single observed case): warning at 17:30, 57 GB by 02:37 next day. Minutes of detection delay are cheap.
 - F7. `man launchd.plist`: an unset `ProcessType` gets "light resource limits ... throttling its CPU usage and I/O bandwidth"; `Interactive` gets none.
 - F8. zsh's builtin `log` shadows `/usr/bin/log`; always use absolute paths.
+- F9. Live incident, 2026-12-11 (checked read-only by the agent): fseventsd PID 56148 (started 2026-12-09 16:13:56 UTC) logged `event table has grown too large. (filled 196608 / mask 0x3ffff)` at 14:23:50.325 UTC; by 17:16 UTC it showed 18 GB in `top` (15 GB compressed), swap 15.2 of 16 GB, load 87. The design's search found the warning; the decision walk-through (identity, age, cooldown) said restart. The user sent SIGTERM with sudo; launchd relaunched it within 10 s (new PID, ~2 MB) and swap fell to 9.7 GB. A watchdog would have acted at about 14:25 UTC, ~3 h earlier.
+- F10. Under that load (load 87), a `log show` search over ~7.5 h of stored log (oldest fseventsd record 09:45 UTC) took 45 s wall / 20 s CPU.
+- F11. `log show --start` reads a time without an offset as **local** time; `--start 'YYYY-MM-DD HH:MM:SS+0000'` is read as UTC (verified). Compact output with `--timezone UTC` prints `YYYY-MM-DD HH:MM:SS.mmm` (milliseconds, no offset).
+- F12. `log` records its own invocation (args included) in the unified log, so a search on message text alone matches the search itself. Real-system tests that write a probe with `/usr/bin/logger` must also filter on the process (`process == "logger"`); the production predicate filters on `processImagePath`, so it is unaffected.
+- F13. `sudo` cannot prompt for a password through a non-interactive shell (Claude Code's `!` prefix); the installer must be run from a real terminal.
 
 ## Approaches considered (for trigger 1, the log watch)
 
@@ -77,7 +82,7 @@ behind a trait so B can be added later without touching the decision logic.
 
 ### Shape
 
-One binary, one thread, one loop. A `Watchdog` struct holds state and depends on five traits;
+One binary and one decision loop on one thread (the child runner may use short-lived reader threads). A `Watchdog` struct holds state and depends on five traits;
 `main` builds it from the real adapters with compile-time constant paths.
 
 ```
@@ -107,9 +112,9 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 
 ### Trigger 1: warning
 
-- Every 2 minutes: `log show --style compact --timezone UTC --start '<since>' --predicate 'processImagePath == "<F1 path>" AND eventMessage BEGINSWITH "event table has grown too large"'`, where `<since>` is the wall-clock time of the last **successful** search minus 1 minute of overlap, and never less than 5 minutes back. So a delayed poll, a timed-out search or a long sleep widens the next window instead of leaving a gap.
-- At startup, and after any failed boot search: the same search with `--last boot` (deadline 120 s), so a warning logged while the watchdog was down is not missed. Until a boot search succeeds, each poll retries it.
-- **Timestamps are UTC.** `--timezone UTC` is mandatory: without it `log show` prints local time with no offset, in the timezone in force when the entry was written (`man log`), and the comparison below would silently discard real warnings. The compact timestamp `YYYY-MM-DD HH:MM:SS.ffffff` is parsed as UTC (days-from-civil arithmetic; no crate needed).
+- Every 2 minutes: `log show --style compact --timezone UTC --start '<since, UTC, with +0000>' --predicate 'processImagePath == "<F1 path>" AND eventMessage BEGINSWITH "event table has grown too large"'`, where `<since>` is the wall-clock time of the last **successful** search minus 1 minute of overlap, and never less than 5 minutes back. So a delayed poll, a timed-out search or a long sleep widens the next window instead of leaving a gap.
+- At startup, and after any failed boot search: the same search with `--last boot` (deadline 120 s), so a warning logged while the watchdog was down is not missed. Until a boot search succeeds, each poll retries it. (F10: under heavy load this search can approach the deadline; a timeout only delays it, it is never skipped.)
+- **Timestamps are UTC, both ways (contract; proven by the OS contract tests below).** Output: `--timezone UTC` so records print in UTC (without it `log show` prints offset-less local time). Input: `--start` carries an explicit `+0000` offset, because an offset-less `--start` is read as local time (F11) and would aim the window hours into the future, so every search would return nothing and count as success. Record timestamps are parsed as UTC with millisecond precision as observed (F11); the parser must accept exactly what the real `log show` prints, which a test against real output proves (days-from-civil arithmetic; no crate needed).
 - **Parsing.** Only lines that fully match the compact record header (`<timestamp> <type> fseventsd[<pid>:<tid>] ...`) are records; the PID is taken from that header, never from message text. Other lines (the `Filtering the log data using ...` line, the column header, continuation lines) are ignored.
 - A match counts only if its PID is the **current** fseventsd and its timestamp is not before that process's start, compared at one-second precision (start truncated to the second) so a warning logged in the first second is accepted. Stale lines from an old process are logged and ignored.
 - Act once per target: remember the last target restarted for a warning.
@@ -129,7 +134,7 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 - **Minimum age**: never signal an fseventsd younger than 60 s (well above launchd's 10 s minimum runtime; guards AG1).
 - **Restart sequence**: identity check → SIGTERM → poll every 250 ms up to 10 s for exit (alive check uses identity, not bare PID) → if still alive, identity check → SIGKILL → wait up to 5 s → poll launchctl once a second, up to 30 s, for a **new** PID. Log the outcome: new PID and time to relaunch, or an error that fseventsd has not come back (the watchdog cannot start it: `kickstart -k` fails under SIP).
 - **Stopping.** SIGTERM sets a stop flag (the handler only stores to an atomic). The loop, sleeps and child waits check it and the daemon exits with status 0 within about a second. A restart sequence that has already sent SIGTERM to fseventsd runs to completion first (at most ~45 s), so the plist sets `ExitTimeOut` to 60 (launchd's default is "system-defined", `man launchd.plist`). A restart that has not yet sent SIGTERM is abandoned.
-- **Single instance.** The daemon takes an exclusive `flock` on `/var/run/fseventsd-watchdog.lock` (root-owned) at start and exits with an error if another instance holds it, so a manual `sudo fseventsd-watchdog` cannot run a second loop with its own cooldown (AG1).
+- **Single instance (C9).** The daemon takes an exclusive non-blocking `flock` on `/var/run/fseventsd-watchdog.lock` (opened with `O_NOFOLLOW`, created 0644) at start. If another instance holds it (`EWOULDBLOCK`), it logs an error and exits non-zero, so a manual `sudo fseventsd-watchdog` cannot run a second loop with its own cooldown (AG1). If the lock cannot be opened for any other reason (e.g. `EACCES`: not running as root), it logs an error with the hint "not running as root; the lock is skipped" and continues without the lock: a non-root process cannot read fseventsd's footprint or signal it (F3), so it cannot restart anything. This is also the path the non-root daemon-loop integration test exercises.
 - **Never exits on errors.** Every OS failure is logged and retried next tick. (launchd would restart it anyway, but a crash loop would hide the real error.)
 
 ### Logging
@@ -175,7 +180,14 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 - Child-runner tests with fake executables: normal output, non-zero exit, a fake that sleeps past a short test deadline (killed and reaped), a fake that writes more than the cap, a missing executable, and the stop flag interrupting a wait.
 - `--check` report rendering is driven through the traits, so the root-only success output and every FAIL line are covered with fakes; exit codes 0, 1 and 2 are asserted.
 - `main` stays a thin shim over `run(args, adapters) -> exit code`. Built-binary integration tests cover `--version`, `--help`, usage errors (exit 2), `--check` as a normal user (EPERM path, exit 1), and the daemon loop started then stopped with SIGTERM (exit 0, within a second thanks to the sliced sleep).
-- Coverage patterns for 100% regions: no conversions that cannot fail in practice (compare path bytes rather than `from_utf8`); each `?` path gets a test that reaches it; no coverage exclusions.
+- **Coverage pattern for 100% regions (no exclusions).** Each OS adapter is split in two: a branch-free `unsafe` shim that makes the syscall and returns the raw result (`rc`, `errno`, buffer), and a pure `map(rc, errno, buf) -> Result<..>` function holding every branch. The shim is covered by the real-system tests; `map` is covered by unit tests with injected values, so OS errors that cannot be provoked on demand are still tested. Failures that cannot happen in practice use non-branching forms (compare path bytes rather than `from_utf8`; `expect` only for true invariants, with the invariant in the message). Writes to the log (stdout/stderr) ignore errors with `let _ =`, since there is nowhere to report them. The stop flag is passed into the loop and the child runner (an `Arc<AtomicBool>` or `&AtomicBool`), never read from a global, so tests set it directly; only `main` wires it to the SIGTERM handler.
+- **OS contract tests (C10).** Every assumption about an OS command's input or output format is stated in this doc as a contract and proven by a test that runs the real command, on this Mac and on CI's `macos-latest` (asserting shape, not this Mac's values):
+  - `launchctl print system/com.apple.fseventsd` yields a PID that the parser extracts from the top-level `pid = N` line, and that PID's `exe_path` is F1.
+  - The time window: write a probe with `/usr/bin/logger`, then run the production search code path (with the predicate swapped for `process == "logger" AND eventMessage == "<probe>"`, F12) with `<since>` computed by the production code from the wall clock; the probe is found, and its parsed timestamp is within a few seconds of the wall clock. This catches a wrong offset or a wrong precision.
+  - The production predicate runs against the real log without error (zero or more records), proving the predicate syntax.
+  - Record parsing: every line of a real `log show --style compact --timezone UTC` sample either parses as a header-anchored record or is one of the known non-record lines.
+- Built-binary tests that spawn the daemon pass `LLVM_PROFILE_FILE` through (the test harness does not `env_clear` them) so coverage is collected, wait for the `start` log line before sending SIGTERM, and are killed via their own process group if they overrun. The child runner puts each child in its own process group and kills the group on timeout, so a `log` child cannot outlive its deadline.
+- **Definition of Done.** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and the `.coverage-thresholds.json` command (100% lines, functions, regions) pass locally and on CI; every OS contract test above passes on this Mac and on CI; `scripts/install.sh` and `scripts/uninstall.sh` pass `bash -n` and are reviewed (not run by the agent); the README covers install from a real terminal (F13), `--check`, the Background Items notice, and uninstall. Acceptance after the user installs: `sudo fseventsd-watchdog --check` prints `OK`.
 - Safety: integration tests that run the real daemon loop or `--check` refuse to run when `euid == 0` (they fail with a message), so a test can never signal the real fseventsd. No test sends a signal to anything but a process the test spawned.
 
 ## Assumptions
@@ -190,6 +202,8 @@ with the reason, take no action. This closes PID reuse and the launchctl-to-kill
 - C7. One 15-minute cooldown shared by both triggers; warnings during it are deferred, not dropped; loud log line above 4 restarts in 2 hours. — user: "3A"
 - C8. No daemon verbose flag; `--check --verbose` for on-demand debugging. — user: "A" (to decision 4, verbose output)
 - C6. Root can read fseventsd's footprint with `proc_pid_rusage`. — user's sudo probe output (F3)
+- C9. Keep the single-instance lock; if it cannot be opened because the process is not root, log an error with a hint and carry on (a non-root copy cannot read or signal fseventsd). — user: "1A" (round-2 clarification, Question 1)
+- C10. The design states OS-format details as contracts, and each is proven by a test that runs the real command (here and on CI), rather than relying on details pinned on paper. — user: "2A" (round-2 clarification, Question 2)
 
 ### Confirmed agent proposals
 
@@ -221,6 +235,8 @@ exact parsing code (within F5), and the work-unit split.
 ## Revision history
 
 - Round 1 of the design review gate (2026-12-10): added `--timezone UTC` and header-anchored parsing; a shared child runner with deadlines for every command (launchctl 10 s); `--check` checks the watchdog's own job and log, reads the last restart from the log, and has exit codes 0/1/2; search window runs from the last successful search (still at least 5 minutes, refining C-A2); monotonic vs wall clock; interruptible sleep; single-instance lock; usage errors; installer hardening; test-safety guard. Remaining minor follow-ups are BEADS tasks under the epic.
+
+- Round 2 (2026-12-11): Clarify signal C3 (four blockers induced by the round-1 fixes). The user answered "1A 2A". Fixed: `--start` carries `+0000` (F11); millisecond timestamps; lock falls back for non-root (C9); OS contract tests (C10); coverage pattern (shim + pure `map`), injected stop flag, process groups, readiness wait, Definition of Done. Added F9–F13 from the live incident of 2026-12-11. New gate occurrence starts at round 1.
 
 ## Follow-ups (not in this project)
 
