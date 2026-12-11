@@ -57,6 +57,19 @@ fn record_ending_at_bracket_parses() {
 }
 
 #[test]
+fn record_with_empty_thread_id_parses() {
+    // Real `log show` output has records like `callservicesd[13184:]`.
+    let out = "2026-12-11 14:23:50.325 UA fseventsd[321:] (lib) m\n";
+    assert_eq!(
+        parse_records(out, "fseventsd"),
+        vec![Match {
+            pid: 321,
+            at: UtcMicros(T),
+        }]
+    );
+}
+
+#[test]
 fn wrong_image_ignored() {
     let out = "2026-12-11 14:23:50.325 E  notfseventsd[5:6] x\n\
                2026-12-11 14:23:50.325 E  fseventsd2[5:6] x\n";
@@ -93,7 +106,6 @@ fn header_rejections() {
         "2026-12-11 14:23:50.325 E  fseventsd[:a] m",
         "2026-12-11 14:23:50.325 E  fseventsd[+1:a] m",
         "2026-12-11 14:23:50.325 E  fseventsd[99999999999:a] m",
-        "2026-12-11 14:23:50.325 E  fseventsd[1:] m",
         "2026-12-11 14:23:50.325 E  fseventsd[1:xyz] m",
     ] {
         assert!(!is_record_header(bad), "should reject {bad:?}");

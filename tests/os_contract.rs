@@ -139,17 +139,43 @@ fn real_records_parse_or_are_known() {
     .expect("log show runs");
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     for line in out.stdout.lines() {
-        if is_record_header(line) || line.starts_with("Timestamp ") {
-            continue;
-        }
-        let starts_with_timestamp = line.len() >= 23
-            && line.is_char_boundary(23)
-            && fseventsd_watchdog::timefmt::parse_compact(&line[..23]).is_some();
         assert!(
-            !starts_with_timestamp,
+            is_known_line(line),
             "timestamped line is not a record header: {line:?}"
         );
     }
+}
+
+/// Record-type code of `log show` marker lines (for example
+/// `=== system wallclock time adjusted`). They are not log records.
+const MARKER_TYPE: &str = "Ts";
+
+/// True if `line` is a record header, a non-timestamped line (header,
+/// continuation), or a known marker line. False for any other timestamped line.
+fn is_known_line(line: &str) -> bool {
+    if is_record_header(line) || line.starts_with("Timestamp ") {
+        return true;
+    }
+    let starts_with_timestamp = line.len() >= 23
+        && line.is_char_boundary(23)
+        && fseventsd_watchdog::timefmt::parse_compact(&line[..23]).is_some();
+    if !starts_with_timestamp {
+        return true;
+    }
+    line[23..].split_whitespace().next() == Some(MARKER_TYPE)
+}
+
+#[test]
+fn line_classifier_accepts_markers_and_rejects_unknown_formats() {
+    let header = "2026-12-11 19:49:24.951 Df fseventsd[1:a] m";
+    let marker = "2026-12-11 19:49:24.951 Ts [0:0] === system wallclock time adjusted";
+    let unknown = "2026-12-11 19:49:24.951 Zz something new";
+    assert!(is_known_line(header));
+    assert!(is_known_line(marker));
+    assert!(is_known_line("  continuation line"));
+    assert!(is_known_line("Timestamp               Ty Process[PID:TID]"));
+    assert!(!is_known_line(unknown));
+    assert!(!is_known_line("2026-12-11 19:49:24.951"));
 }
 
 #[test]

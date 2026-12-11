@@ -52,7 +52,6 @@ fn process_token(rest: &str, open: usize) -> Option<(&str, u32)> {
     let well_formed = !name.is_empty()
         && (after.is_empty() || after.starts_with(' '))
         && pid.bytes().all(|b| b.is_ascii_digit())
-        && !tid.is_empty()
         && tid.bytes().all(|b| b.is_ascii_hexdigit());
     if !well_formed {
         return None;
