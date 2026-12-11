@@ -3,7 +3,11 @@
 pub mod config;
 pub mod logline;
 pub mod os;
+pub mod restart;
 pub mod runner;
 pub mod timefmt;
 pub mod traits;
 pub mod types;
+
+#[cfg(test)]
+mod tests;
