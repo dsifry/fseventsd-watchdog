@@ -11,7 +11,8 @@ fn production_values() {
     assert_eq!(c.fseventsd_path, F1);
     assert_eq!(c.own_label, "local.fseventsd-watchdog");
     assert_eq!(c.log_file, "/var/log/fseventsd-watchdog.log");
-    assert_eq!(c.lock_path, "/var/run/fseventsd-watchdog.lock");
+    assert_eq!(c.lock_dir, "/var/run/fseventsd-watchdog");
+    assert_eq!(c.lock_name, "lock");
     assert_eq!(c.lock_owner_uid, 0);
     assert_eq!(c.fseventsd_image, "fseventsd");
     assert_eq!(

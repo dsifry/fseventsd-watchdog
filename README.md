@@ -61,15 +61,18 @@ with `sudo` (run it as yourself; it asks for `sudo` when it needs it).
 
 What the installer does, in order. It prints each step as it goes.
 
-1. Builds the program as you, with `cargo build --release`. If the
-   build fails it stops here, before asking for your password.
+1. Makes `sudo` forget any password it still remembers from earlier,
+   then builds the program as you, with `cargo build --release`. That
+   way nothing that runs during the build can act as root. If the build
+   fails it stops here, before asking for your password.
 2. Checks that the two install folders, and every folder above them,
    can be changed by root only. If anyone else could write there, they
    could swap the program that root runs, so the installer refuses.
 3. Asks for your password.
 4. Stops the watchdog if one is already installed.
 5. Copies the program and the launchd job file into place, owned by
-   root.
+   root. It only copies the program this run just built, and it refuses
+   if either file in the repository is a symlink.
 6. Starts the watchdog and waits for its first log line.
 7. Runs the health check (see below) and shows the result.
 
@@ -88,7 +91,7 @@ version.
 | `/usr/local/libexec/fseventsd-watchdog` | The program. |
 | `/Library/LaunchDaemons/local.fseventsd-watchdog.plist` | The launchd job. launchd is the part of macOS that starts background programs; this file tells it to start the watchdog at boot and to restart it if it stops. |
 | `/var/log/fseventsd-watchdog.log` | The log file. It is created when the watchdog first runs. |
-| `/var/run/fseventsd-watchdog.lock` | A lock file that makes sure only one copy runs. macOS clears it at every boot. |
+| `/var/run/fseventsd-watchdog/` | A small folder that only root can open. It holds one empty file, `lock`, that makes sure only one copy of the watchdog runs. The installer does not create it: the watchdog creates it each time it starts. macOS empties `/var/run` whenever the Mac starts up, so the watchdog recreates it at every boot. |
 
 ### The "Background Items Added" notice
 
@@ -224,7 +227,7 @@ cd ~/Developer/fseventsd-watchdog
 ```
 
 Run this in Terminal too. It stops the watchdog and removes the program,
-the launchd job file and the lock file. It keeps the log file,
+the launchd job file and the lock folder. It keeps the log file,
 `/var/log/fseventsd-watchdog.log`, and prints its path; delete it
 yourself if you do not want it (`sudo rm /var/log/fseventsd-watchdog.log`).
 It is safe to run more than once.

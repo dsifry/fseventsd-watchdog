@@ -125,7 +125,7 @@ fn run_daemon(cfg: &Config, stop: &AtomicBool, mut out: &mut dyn Write) -> i32 {
     let clock = RealClock::new();
     // Named, and alive until this function returns: dropping the
     // descriptor releases the flock, so it must outlive the loop.
-    let _lock = match acquire_lock(cfg.lock_path, cfg.lock_owner_uid) {
+    let _lock = match acquire_lock(cfg.lock_dir, cfg.lock_name, cfg.lock_owner_uid) {
         LockOutcome::Held(fd) => Some(fd),
         LockOutcome::Contended => {
             let line = LogLine::new(clock.wall(), Level::Error, Event::Error)

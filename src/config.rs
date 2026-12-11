@@ -28,9 +28,12 @@ pub struct Config {
     pub own_label: &'static str,
     /// The watchdog's own log file.
     pub log_file: &'static str,
-    /// The single-instance lock file.
-    pub lock_path: &'static str,
-    /// The uid that must own the lock file.
+    /// The directory that holds the single-instance lock file. Only
+    /// its owner may get into it; the daemon creates it at start.
+    pub lock_dir: &'static str,
+    /// The lock file's name inside `lock_dir` (a plain name, no `/`).
+    pub lock_name: &'static str,
+    /// The uid that must own the lock directory and the lock file.
     pub lock_owner_uid: u32,
     /// The image basename that log records must carry.
     pub fseventsd_image: &'static str,
@@ -54,7 +57,8 @@ pub const PRODUCTION: Config = Config {
     fseventsd_path: f1_path!(),
     own_label: "local.fseventsd-watchdog",
     log_file: "/var/log/fseventsd-watchdog.log",
-    lock_path: "/var/run/fseventsd-watchdog.lock",
+    lock_dir: "/var/run/fseventsd-watchdog",
+    lock_name: "lock",
     lock_owner_uid: 0,
     fseventsd_image: "fseventsd",
     predicate: concat!(

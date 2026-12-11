@@ -7,7 +7,9 @@
 #     ./scripts/install.sh
 #
 # It builds the program as you, and only then asks for your password so
-# that root can put two files in place and start the job:
+# that root can put two files in place and start the job. (Before the
+# build it makes sudo forget any password it still remembers, so that
+# nothing in the build can use it.)
 #
 #     /usr/local/libexec/fseventsd-watchdog                    (the program)
 #     /Library/LaunchDaemons/local.fseventsd-watchdog.plist    (the launchd job)
@@ -106,10 +108,26 @@ require_file_or_absent() {
   fi
 }
 
-# Set to 1 between stopping the old watchdog and starting the new one.
+# Stops the script unless the path is an ordinary file and not a
+# symlink. Root copies two files out of this repository (the program and
+# the launchd job file); it must copy the file that was built and
+# checked, never whatever a link in the repository points at.
+require_plain_file() {
+  local path="${1}"
+  if [ -L "${path}" ]; then
+    die "${path} is a symlink; refusing to install it"
+  fi
+  if [ ! -f "${path}" ]; then
+    die "${path} is missing or is not an ordinary file; refusing to install it"
+  fi
+}
+
+# Set to 1 from just before the old watchdog is stopped until the new
+# one is started.
 changing=0
 
-# Runs when the script ends. If it failed part-way, says plainly whether
+# Runs when the script ends, also after Control-C. If it stopped
+# part-way through the change, it asks launchd and says plainly whether
 # a watchdog is running. (shellcheck cannot see that the trap below
 # calls it.)
 # shellcheck disable=SC2329
@@ -117,7 +135,9 @@ on_exit() {
   local code="$?"
   if [ "${code}" -ne 0 ] && [ "${changing}" -eq 1 ]; then
     if job_loaded; then
-      printf '\nThe install did not finish, but a watchdog job is still loaded.\nRun: sudo %s --check\n' "${BIN_DST}" >&2
+      printf '\nThe install did not finish. launchd still has a watchdog job loaded.\n' >&2
+      printf 'If it was being stopped, it can be gone within a minute, so check: sudo %s --check\n' "${BIN_DST}" >&2
+      printf 'To finish the install, run ./scripts/install.sh again.\n' >&2
     else
       printf '\nThe watchdog is NOT running.\nFix the problem above and run ./scripts/install.sh again.\n' >&2
     fi
@@ -146,14 +166,30 @@ readonly BUILT="${REPO_DIR}/target/release/fseventsd-watchdog"
 readonly PLIST_SRC="${REPO_DIR}/launchd/local.fseventsd-watchdog.plist"
 
 [ -f "${REPO_DIR}/Cargo.toml" ] || die "${REPO_DIR} does not look like the fseventsd-watchdog repository"
-[ -f "${PLIST_SRC}" ] || die "missing ${PLIST_SRC}"
+require_plain_file "${PLIST_SRC}"
 command -v cargo >/dev/null 2>&1 || die "cargo was not found. Install Rust from https://rustup.rs, open a new Terminal window and run this again"
 
+# sudo remembers a password for a few minutes. While it does, anything
+# the build runs could become root without asking. So forget it now; the
+# password is asked for after the build.
+step "Making sudo forget any password it remembers (sudo -k), so the build cannot use it"
+/usr/bin/sudo -k
+
+# The build must write to BUILT, and the file found there afterwards
+# must come from this build, not an older one. So: ignore a build target
+# set in the environment (cargo would write to target/<name>/release
+# instead), and remove the previous output first. cargo puts the file
+# back even when nothing needed compiling.
 step "Building the program as you (cargo build, release mode)"
+unset CARGO_BUILD_TARGET
+/bin/rm -f "${BUILT}" || die "cannot remove the previous build output ${BUILT}; remove it yourself and run this again"
 cargo build --release --locked --manifest-path "${REPO_DIR}/Cargo.toml" --target-dir "${REPO_DIR}/target"
 
 step "Checking what was built"
-[ -f "${BUILT}" ] || die "the build did not produce ${BUILT}"
+if [ ! -e "${BUILT}" ] && [ ! -L "${BUILT}" ]; then
+  die "the build did not produce ${BUILT}. The usual cause is a cargo config file that sets build.target, which makes cargo write somewhere else. Look for it in .cargo/config.toml here, in a folder above this one, or in ~/.cargo/config.toml, remove it and run this again"
+fi
+require_plain_file "${BUILT}"
 "${BUILT}" --version
 /usr/bin/plutil -lint "${PLIST_SRC}"
 
@@ -179,6 +215,10 @@ if [ ! -e "${BIN_DIR}" ]; then
 fi
 require_root_only_dir "${BIN_DIR}"
 
+# From here until the new job is started, a failure (or Control-C, for
+# example while waiting for the old job to stop) ends with a plain
+# statement of whether a watchdog is running.
+changing=1
 if job_loaded; then
   step "Stopping the installed watchdog (sudo /bin/launchctl bootout, by plist path)"
   if [ -f "${PLIST_DST}" ]; then
@@ -190,17 +230,19 @@ if job_loaded; then
   fi
   wait_until_unloaded || die "the old watchdog is still loaded after ${UNLOAD_WAIT_SECONDS} s; no files were replaced"
 fi
-changing=1
 
 # Copy to a temporary name first, then rename. The rename swaps the
 # whole file in one step and gives it a new identity on disk; macOS can
-# kill a program whose file was overwritten in place.
+# kill a program whose file was overwritten in place. Each source is
+# checked once more right before root copies it.
 step "Installing ${BIN_DST} (root:wheel, mode 0755)"
 /usr/bin/sudo /bin/rm -f "${BIN_TMP}" "${PLIST_TMP}"
+require_plain_file "${BUILT}"
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 "${BUILT}" "${BIN_TMP}"
 /usr/bin/sudo /bin/mv -f "${BIN_TMP}" "${BIN_DST}"
 
 step "Installing ${PLIST_DST} (root:wheel, mode 0644)"
+require_plain_file "${PLIST_SRC}"
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 0644 "${PLIST_SRC}" "${PLIST_TMP}"
 /usr/bin/sudo /bin/mv -f "${PLIST_TMP}" "${PLIST_DST}"
 
@@ -249,9 +291,15 @@ printf 'Health check: sudo %s --check\n' "${BIN_DST}"
 printf 'Uninstall:    %s/scripts/uninstall.sh\n' "${REPO_DIR}"
 
 if [ "${check_ok}" -ne 1 ] || [ "${saw_start}" -ne 1 ]; then
-  printf '\nERROR: the watchdog is installed, but it did not pass its checks.\n' >&2
-  printf 'Read the lines marked FAIL above and the end of %s.\n' "${LOG_FILE}" >&2
-  printf 'When fixed, run: sudo %s --check\n' "${BIN_DST}" >&2
+  if [ "${check_ok}" -ne 1 ]; then
+    printf '\nERROR: the watchdog is installed, but the health check found problems.\n' >&2
+    printf 'Read the lines marked FAIL above and the end of %s.\n' "${LOG_FILE}" >&2
+    printf 'When fixed, run: sudo %s --check\n' "${BIN_DST}" >&2
+  else
+    printf '\nERROR: the watchdog is installed and the health check passed, but no start line appeared in %s within %s s.\n' "${LOG_FILE}" "${START_WAIT_SECONDS}" >&2
+    printf 'It may only have been slow to start. Read the end of %s for a line with the word start or an error.\n' "${LOG_FILE}" >&2
+    printf 'Then run the health check again: sudo %s --check\n' "${BIN_DST}" >&2
+  fi
   exit 1
 fi
 

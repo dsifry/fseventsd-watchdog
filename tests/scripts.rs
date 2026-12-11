@@ -35,6 +35,7 @@ const SYSTEM_TOOLS: &[&str] = &[
     "chown",
     "chmod",
     "mkdir",
+    "rmdir",
     "stat",
     "ls",
     "sleep",
@@ -185,6 +186,33 @@ fn build_line(install: &str) -> usize {
     let found = code_lines_with(install, "cargo build --release");
     assert_eq!(found.len(), 1, "expected exactly one cargo build line");
     found[0]
+}
+
+/// The installer's one `sudo` line that needs no password and gives no
+/// rights: `sudo -k` forgets a saved password. It runs before the
+/// build; every other `sudo` line comes after it.
+const DROP_SUDO_TICKET: &str = "/usr/bin/sudo -k";
+
+/// The line number of the installer's first `sudo` that acts as root
+/// (so not the `sudo -k` line).
+fn first_root_sudo(install: &str) -> usize {
+    let lines: Vec<&str> = install.lines().collect();
+    code_lines_with(install, "sudo")
+        .into_iter()
+        .find(|&n| lines[n - 1].trim() != DROP_SUDO_TICKET)
+        .expect("the installer must use sudo")
+}
+
+/// The body of the shell function `name`: the lines after `name() {`
+/// up to the closing `}` in the first column.
+fn function_body(script: &str, name: &str) -> String {
+    let start = only_line(script, &format!("{name}() {{"));
+    script
+        .lines()
+        .skip(start)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Runs `plutil -extract <key> raw` on the plist. `Err` carries
@@ -395,7 +423,19 @@ fn paths_match_production() {
     }
     assert_eq!(constant(&install, "BIN_DIR"), BINARY_DIR);
     assert_eq!(constant(&install, "PLIST_DIR"), PLIST_DIR);
-    assert_eq!(constant(&uninstall, "LOCK_FILE"), PRODUCTION.lock_path);
+    // The lock: a folder and the one file in it, as the daemon makes them.
+    assert_eq!(constant(&uninstall, "LOCK_DIR"), PRODUCTION.lock_dir);
+    assert_eq!(
+        constant(&uninstall, "LOCK_FILE"),
+        format!("{}/{}", PRODUCTION.lock_dir, PRODUCTION.lock_name)
+    );
+    assert_eq!(PRODUCTION.lock_dir, "/var/run/fseventsd-watchdog");
+    assert_eq!(PRODUCTION.lock_name, "lock");
+    // Where the lock file was before it moved into the folder.
+    assert_eq!(
+        constant(&uninstall, "OLD_LOCK_FILE"),
+        "/var/run/fseventsd-watchdog.lock"
+    );
 
     // The hint the daemon prints names the installer by this path.
     assert!(repo_path(INSTALL).is_file());
@@ -404,18 +444,265 @@ fn paths_match_production() {
 #[test]
 fn install_sudo_only_after_build() {
     let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
     let build = build_line(&install);
     let sudo = code_lines_with(&install, "sudo");
     assert!(!sudo.is_empty(), "the installer must use sudo");
+    // The only sudo before the build is the one that forgets a saved
+    // password. It runs nothing as root.
+    let before: Vec<usize> = sudo.iter().copied().filter(|&n| n < build).collect();
+    assert_eq!(before.len(), 1, "sudo lines before the build: {before:?}");
+    assert_eq!(lines[before[0] - 1], DROP_SUDO_TICKET);
+    let first_root = first_root_sudo(&install);
     assert!(
-        sudo[0] > build,
-        "first sudo (line {}) must come after the build (line {build})",
-        sudo[0]
+        first_root > build,
+        "first sudo as root (line {first_root}) must come after the build (line {build})"
     );
     // Every use is the absolute path.
     assert_eq!(sudo, code_lines_with(&install, "/usr/bin/sudo "));
     // The build itself never runs under sudo.
-    assert!(!code_of(install.lines().nth(build - 1).unwrap()).contains("sudo"));
+    assert!(!code_of(lines[build - 1]).contains("sudo"));
+}
+
+#[test]
+fn install_forgets_a_saved_sudo_password_before_the_build() {
+    // A saved password (sudo keeps one for a few minutes) would let
+    // anything the build runs become root without asking.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let drop = only_line(&install, DROP_SUDO_TICKET);
+    assert_eq!(lines[drop - 1], DROP_SUDO_TICKET, "exactly this, alone");
+    let build = build_line(&install);
+    assert!(
+        drop < build,
+        "sudo -k (line {drop}) must come before the build"
+    );
+    // No command that could save a password again sits in between: the
+    // password is first asked for after the build.
+    assert_eq!(
+        first_root_sudo(&install),
+        only_line(&install, "/usr/bin/sudo -v")
+    );
+    assert!(only_line(&install, "/usr/bin/sudo -v") > build);
+    // It is announced like every other sudo line.
+    assert!(
+        lines[drop - 2].trim_start().starts_with("step \""),
+        "{}",
+        lines[drop - 2]
+    );
+    assert!(lines[drop - 2].contains("sudo -k"));
+    // And it comes after the guards, so a refused run changes nothing.
+    assert!(code_lines_with(&install, "-eq 0 ]")[0] < drop);
+    assert!(code_lines_with(&install, "[ -t 0 ]")[0] < drop);
+}
+
+#[test]
+fn install_never_installs_a_stale_build() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let build = build_line(&install);
+
+    // BUILT is where cargo writes for the host with these flags ...
+    only_line(
+        &install,
+        "readonly BUILT=\"${REPO_DIR}/target/release/fseventsd-watchdog\"",
+    );
+    assert!(lines[build - 1].contains("--target-dir \"${REPO_DIR}/target\""));
+    assert!(lines[build - 1].contains("--locked"));
+    assert!(
+        !lines[build - 1].contains("--target "),
+        "no explicit target: BUILT is the host path"
+    );
+    // ... and the environment cannot send the build somewhere else.
+    let unset = only_line(&install, "unset CARGO_BUILD_TARGET");
+    assert_eq!(lines[unset - 1], "unset CARGO_BUILD_TARGET");
+    assert!(unset < build);
+
+    // The previous output is removed first, as the user, so a file at
+    // BUILT after the build was made by this build.
+    let remove = only_line(&install, "/bin/rm -f \"${BUILT}\"");
+    assert!(
+        lines[remove - 1].starts_with("/bin/rm -f \"${BUILT}\" || die \""),
+        "{}",
+        lines[remove - 1]
+    );
+    assert!(!lines[remove - 1].contains("sudo"));
+    assert!(remove < build);
+    assert!(
+        (remove..build).all(|n| !code_of(lines[n - 1]).contains("exit")
+            && !lines[n - 1].trim_start().starts_with("if ")),
+        "nothing may skip the build after the old output is removed"
+    );
+
+    // After the build a missing output is refused, and the message
+    // names the likely cause.
+    let missing = only_line(&install, "die \"the build did not produce ${BUILT}");
+    assert!(missing > build);
+    assert!(
+        lines[missing - 1].contains("build.target"),
+        "{}",
+        lines[missing - 1]
+    );
+    assert!(
+        lines[missing - 2].contains("! -e \"${BUILT}\"")
+            && lines[missing - 2].contains("! -L \"${BUILT}\""),
+        "{}",
+        lines[missing - 2]
+    );
+    // The built file is run and copied only after that check.
+    let version = only_line(&install, "\"${BUILT}\" --version");
+    let copy = only_line(&install, "\"${BUILT}\" \"${BIN_TMP}\"");
+    assert!(missing < version && version < copy);
+    // Nothing else can put a file at BUILT: no copy, move or link.
+    for tool in ["/bin/cp", "/bin/ln", "ln "] {
+        assert!(code_lines_with(&install, tool).is_empty(), "{tool}");
+    }
+}
+
+#[test]
+fn install_refuses_symlinked_sources() {
+    // Root copies two files out of the user's repository. It must not
+    // follow a link there.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let body = function_body(&install, "require_plain_file");
+    let link = body
+        .find("if [ -L \"${path}\" ]; then")
+        .expect("symlink check");
+    let plain = body
+        .find("if [ ! -f \"${path}\" ]; then")
+        .expect("file check");
+    assert!(link < plain, "the symlink check comes first");
+    assert_eq!(
+        body.matches("die \"").count(),
+        2,
+        "each check refuses:\n{body}"
+    );
+    assert!(body[link..plain].contains("die \"${path} is a symlink"));
+    assert!(body[plain..].contains("die \"${path} is missing or is not an ordinary file"));
+
+    let first_root = first_root_sudo(&install);
+    for (source, copy) in [
+        (
+            "${BUILT}",
+            "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 \"${BUILT}\" \"${BIN_TMP}\"",
+        ),
+        (
+            "${PLIST_SRC}",
+            "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0644 \"${PLIST_SRC}\" \"${PLIST_TMP}\"",
+        ),
+    ] {
+        let checks = lines_with(&install, &format!("require_plain_file \"{source}\""));
+        assert_eq!(
+            checks.len(),
+            2,
+            "{source}: early, and right before the copy"
+        );
+        // Early: before the password is asked for and anything changes.
+        assert!(checks[0] < first_root, "{source}");
+        // Right before the copy: the line directly above it.
+        let copy_line = only_line(&install, copy);
+        assert_eq!(checks[1] + 1, copy_line, "{source}");
+        for n in &checks {
+            assert_eq!(
+                lines[n - 1],
+                format!("require_plain_file \"{source}\""),
+                "unconditional"
+            );
+        }
+    }
+    // These are the only two files root reads from the repository.
+    for line in code_lines_with(&install, "/usr/bin/sudo ") {
+        let text = lines[line - 1];
+        if text.contains("${BUILT}")
+            || text.contains("${PLIST_SRC}")
+            || text.contains("${REPO_DIR}")
+        {
+            assert!(text.contains("/usr/bin/install -o root -g wheel"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn install_marks_the_change_before_stopping_the_old_job() {
+    // Control-C during the wait for the old job (up to 70 s) must still
+    // end with a plain statement of whether a watchdog is running.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let changing = only_line(&install, "changing=1");
+    assert_eq!(lines[changing - 1], "changing=1", "unconditional");
+    let bootouts = lines_with(&install, "/bin/launchctl bootout");
+    let first_bootout = bootouts
+        .iter()
+        .copied()
+        .find(|&n| !lines[n - 1].contains("step \""))
+        .expect("a bootout line");
+    let wait = only_line(&install, "wait_until_unloaded || die");
+    assert!(changing < first_bootout && first_bootout < wait);
+    // It is cleared only once the new job is started.
+    let bootstrap = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootstrap system \"${PLIST_DST}\"",
+    );
+    let cleared = lines_with(&install, "changing=0");
+    assert_eq!(cleared.len(), 2, "the initial value, and after bootstrap");
+    assert!(cleared[0] < changing && cleared[1] > bootstrap);
+
+    // The exit handler asks launchd, and says what is true either way.
+    let body = function_body(&install, "on_exit");
+    let asked = body.find("if job_loaded; then").expect("asks launchd");
+    let otherwise = body[asked..].find("else").expect("else") + asked;
+    let loaded = &body[asked..otherwise];
+    let unloaded = &body[otherwise..];
+    assert!(
+        loaded.contains("still has a watchdog job loaded"),
+        "{loaded}"
+    );
+    assert!(loaded.contains("--check"), "{loaded}");
+    assert!(!loaded.contains("NOT running"), "{loaded}");
+    assert!(
+        unloaded.contains("The watchdog is NOT running."),
+        "{unloaded}"
+    );
+    assert!(body.contains("[ \"${code}\" -ne 0 ] && [ \"${changing}\" -eq 1 ]"));
+}
+
+#[test]
+fn install_final_error_names_the_actual_cause() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let outer = only_line(
+        &install,
+        "if [ \"${check_ok}\" -ne 1 ] || [ \"${saw_start}\" -ne 1 ]; then",
+    );
+    let inner = only_line(&install, "  if [ \"${check_ok}\" -ne 1 ]; then");
+    assert_eq!(inner, outer + 1);
+    let tail = &lines[inner..];
+    let other = tail.iter().position(|l| *l == "  else").expect("else");
+    let end = tail.iter().position(|l| *l == "  fi").expect("fi");
+    assert!(other < end);
+    let check_failed = tail[..other].join("\n");
+    let no_start_line = tail[other..end].join("\n");
+    // A failed health check: its FAIL lines are on the screen.
+    assert!(
+        check_failed.contains("lines marked FAIL above"),
+        "{check_failed}"
+    );
+    // A passed health check has no FAIL lines to point at.
+    assert!(!no_start_line.contains("FAIL"), "{no_start_line}");
+    assert!(
+        no_start_line.contains("the health check passed"),
+        "{no_start_line}"
+    );
+    assert!(no_start_line.contains("no start line"), "{no_start_line}");
+    assert!(no_start_line.contains("\"${LOG_FILE}\""), "{no_start_line}");
+    assert!(
+        no_start_line.contains("\"${START_WAIT_SECONDS}\""),
+        "{no_start_line}"
+    );
+    // Both end in exit 1.
+    assert_eq!(lines[inner + end + 1].trim(), "exit 1");
+    only_line(&install, "lines marked FAIL above");
 }
 
 #[test]
@@ -478,7 +765,7 @@ fn install_refuses_directories_others_can_write() {
 
     // Both install directories and every parent are checked before the
     // first sudo, in one loop.
-    let first_sudo = code_lines_with(&install, "sudo")[0];
+    let first_sudo = first_root_sudo(&install);
     let parents = only_line(
         &install,
         "for dir in \"/\" \"/usr\" \"/usr/local\" \"/Library\" \"${PLIST_DIR}\"; do",
@@ -513,7 +800,14 @@ fn install_refuses_directories_others_can_write() {
         "\"${BUILT}\" \"${BIN_TMP}\"",
     ] {
         for line in lines_with(&install, effect) {
-            if install.lines().nth(line - 1).unwrap().contains("step \"") {
+            let text = install.lines().nth(line - 1).unwrap();
+            if text.contains("step \"") {
+                continue;
+            }
+            // The one exception: before building, the installer removes
+            // its own previous build output, as the user, inside the
+            // repository (see install_never_installs_a_stale_build).
+            if text.starts_with("/bin/rm -f \"${BUILT}\" || die \"") {
                 continue;
             }
             assert!(
@@ -530,7 +824,7 @@ fn install_refuses_odd_destinations() {
     // make `mv` do something other than replace a file.
     let install = read(INSTALL);
     only_line(&install, "require_file_or_absent() {");
-    let first_sudo = code_lines_with(&install, "sudo")[0];
+    let first_sudo = first_root_sudo(&install);
     for dest in ["${BIN_DST}", "${PLIST_DST}"] {
         let line = only_line(&install, &format!("require_file_or_absent \"{dest}\""));
         assert!(line < first_sudo);
@@ -686,13 +980,21 @@ fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
     let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
     assert!(by_path < wait && wait < removal);
 
-    // One loop removes exactly these, and nothing else is removed.
+    // One loop removes exactly these files. The lock file and its
+    // folder have their own steps (see the next test), and nothing else
+    // is removed.
     only_line(
         &uninstall,
-        "for path in \"${BIN_DST}\" \"${PLIST_DST}\" \"${LOCK_FILE}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"; do",
+        "for path in \"${BIN_DST}\" \"${PLIST_DST}\" \"${OLD_LOCK_FILE}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"; do",
     );
-    assert_eq!(code_lines_with(&uninstall, "/bin/rm ").len(), 1);
+    let lock_removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${LOCK_FILE}\"");
+    assert_eq!(
+        code_lines_with(&uninstall, "/bin/rm "),
+        [removal, lock_removal]
+    );
     assert!(!uninstall.contains("rm -r"), "no recursive removal");
+    assert!(!uninstall.contains("rm -fr"), "no recursive removal");
+    assert!(!uninstall.contains("rm -R"), "no recursive removal");
     for line in uninstall.lines() {
         if line.contains("for path in") || code_of(line).contains("/bin/rm") {
             assert!(!line.contains("LOG_FILE"), "the log must be kept: {line}");
@@ -714,6 +1016,104 @@ fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
     let still = only_line(&uninstall, "die \"${path} is still there\"");
     assert_eq!(still, exists[1] + 1);
     assert_eq!(uninstall.lines().last(), Some("exit 0"));
+}
+
+#[test]
+fn uninstall_removes_the_lock_file_then_its_folder() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let wait = only_line(&uninstall, "wait_until_unloaded || die");
+
+    // Everything about the lock sits inside one block that is skipped
+    // when the folder is not there (idempotent, and no password needed
+    // when there is nothing to remove).
+    let dir_checks = lines_with(&uninstall, "if path_exists \"${LOCK_DIR}\"; then");
+    assert_eq!(dir_checks.len(), 2, "once before removing, once to verify");
+    let block = dir_checks[0];
+    assert_eq!(lines[block - 1], "if path_exists \"${LOCK_DIR}\"; then");
+    let block_end = block
+        + lines[block..]
+            .iter()
+            .position(|l| *l == "fi")
+            .expect("end of the lock block");
+    assert!(wait < block, "the job is stopped first");
+    let inside = |n: usize| block < n && n <= block_end;
+
+    // A symlink or a non-folder there is refused before root touches
+    // anything under that name.
+    let link = only_line(&uninstall, "  if [ -L \"${LOCK_DIR}\" ]; then");
+    assert!(
+        lines[link]
+            .trim_start()
+            .starts_with("die \"${LOCK_DIR} is a symlink")
+    );
+    let not_dir = only_line(&uninstall, "  if [ ! -d \"${LOCK_DIR}\" ]; then");
+    assert!(
+        lines[not_dir]
+            .trim_start()
+            .starts_with("die \"${LOCK_DIR} is not a folder")
+    );
+    assert!(inside(link) && inside(not_dir) && link < not_dir);
+    let lock_uses: Vec<usize> = code_lines_with(&uninstall, "/usr/bin/sudo ")
+        .into_iter()
+        .filter(|&n| lines[n - 1].contains("${LOCK_FILE}") || lines[n - 1].contains("${LOCK_DIR}"))
+        .collect();
+    assert!(!lock_uses.is_empty());
+    for n in &lock_uses {
+        assert!(
+            inside(*n) && *n > not_dir,
+            "line {n} must come after the checks"
+        );
+    }
+
+    // Only root can see into the folder, so root does the looking.
+    let body = function_body(&uninstall, "root_path_exists");
+    assert_eq!(
+        body.trim(),
+        "/usr/bin/sudo /bin/test -e \"${1}\" || /usr/bin/sudo /bin/test -L \"${1}\""
+    );
+
+    // The file: skipped if absent, removed, verified gone.
+    let file_checks = lines_with(&uninstall, "if root_path_exists \"${LOCK_FILE}\"; then");
+    assert_eq!(file_checks.len(), 2, "once before removing, once to verify");
+    let file_removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${LOCK_FILE}\"");
+    assert!(file_checks[0] < file_removal && file_removal < file_checks[1]);
+    let file_still = only_line(&uninstall, "die \"${LOCK_FILE} is still there\"");
+    assert_eq!(file_still, file_checks[1] + 1);
+
+    // The folder: removed with rmdir (which only removes an empty
+    // folder, and never follows a symlink), after the file, and
+    // verified gone.
+    let rmdirs = code_lines_with(&uninstall, "/bin/rmdir ");
+    assert_eq!(rmdirs.len(), 1);
+    let rmdir = rmdirs[0];
+    assert!(
+        lines[rmdir - 1]
+            .trim_start()
+            .starts_with("/usr/bin/sudo /bin/rmdir \"${LOCK_DIR}\" || die \""),
+        "{}",
+        lines[rmdir - 1]
+    );
+    assert!(file_still < rmdir && inside(rmdir));
+    let dir_check = dir_checks[1];
+    assert_eq!(
+        lines[dir_check - 1],
+        "  if path_exists \"${LOCK_DIR}\"; then"
+    );
+    let dir_still = only_line(&uninstall, "die \"${LOCK_DIR} is still there\"");
+    assert!(rmdir < dir_check);
+    assert_eq!(dir_still, dir_check + 1);
+    assert!(inside(dir_still));
+
+    // The folder is never handed to rm, and the summary counts it.
+    for n in code_lines_with(&uninstall, "/bin/rm ") {
+        assert!(!lines[n - 1].contains("LOCK_DIR"), "{}", lines[n - 1]);
+    }
+    assert!(
+        lines[dir_still + 1..block_end]
+            .iter()
+            .any(|l| l.trim() == "removed=1")
+    );
 }
 
 #[test]
@@ -749,7 +1149,9 @@ fn readme_covers_the_required_items() {
         // The files it installs.
         BINARY_PATH,
         PRODUCTION.log_file,
-        PRODUCTION.lock_path,
+        PRODUCTION.lock_dir,
+        // The lock folder is new at every boot.
+        "recreates it at every boot",
     ] {
         assert!(readme.contains(needle), "README must mention `{needle}`");
     }

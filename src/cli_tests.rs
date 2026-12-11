@@ -48,10 +48,12 @@ fn leak(path: PathBuf) -> &'static str {
     )
 }
 
-/// A config with temp lock and log paths and the production commands.
+/// A config with a temp lock directory and log path and the production
+/// commands. The daemon creates the lock directory itself.
 fn test_config(dir: &std::path::Path) -> Config {
     Config {
-        lock_path: leak(dir.join("lock")),
+        lock_dir: leak(dir.join("lockdir")),
+        lock_name: "lock",
         lock_owner_uid: uid(),
         log_file: leak(dir.join("watchdog.log")),
         ..PRODUCTION
@@ -149,7 +151,7 @@ fn run_version_help_usage() {
 fn daemon_contended_exits_1_with_hint() {
     assert_not_root();
     let cfg = test_config(&temp_dir("contended"));
-    let held = acquire_lock(cfg.lock_path, uid());
+    let held = acquire_lock(cfg.lock_dir, cfg.lock_name, uid());
     assert!(matches!(held, LockOutcome::Held(_)), "{held:?}");
 
     let (code, out, _) = run_once(&cfg, &[], false);
@@ -182,11 +184,12 @@ fn daemon_unlocked_continues() {
     assert_not_root();
     let dir = temp_dir("unlocked");
     let cfg = test_config(&dir);
-    // A lock file that is not mode 0600 is "not ours": run without it.
-    std::fs::write(cfg.lock_path, "").unwrap();
+    // A lock directory that others can get into is "not ours": run
+    // without the lock.
+    std::fs::create_dir(cfg.lock_dir).unwrap();
     std::fs::set_permissions(
-        cfg.lock_path,
-        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        cfg.lock_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
 
@@ -196,6 +199,10 @@ fn daemon_unlocked_continues() {
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3, "{out}");
     assert!(lines[0].contains(" ERROR error "), "{out}");
+    assert!(
+        lines[0].contains("the lock directory is accessible by group or others"),
+        "{out}"
+    );
     assert!(
         lines[0].contains("without the single-instance lock"),
         "{out}"
@@ -222,7 +229,7 @@ fn daemon_holds_lock_while_running() {
             assert!(Instant::now() < deadline, "no start line: {}", out.text());
             std::thread::sleep(Duration::from_millis(20));
         }
-        let while_running = acquire_lock(cfg.lock_path, uid());
+        let while_running = acquire_lock(cfg.lock_dir, cfg.lock_name, uid());
         stop.store(true, Ordering::SeqCst);
         let code = handle.join().expect("run thread panicked");
         assert!(
@@ -238,7 +245,7 @@ fn daemon_holds_lock_while_running() {
     // descriptor), so allow a moment for the release to show.
     let deadline = Instant::now() + Duration::from_secs(5);
     let after = loop {
-        let outcome = acquire_lock(cfg.lock_path, uid());
+        let outcome = acquire_lock(cfg.lock_dir, cfg.lock_name, uid());
         if matches!(outcome, LockOutcome::Held(_)) || Instant::now() >= deadline {
             break outcome;
         }
