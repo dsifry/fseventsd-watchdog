@@ -53,6 +53,7 @@ Use the `visual-review` skill to take screenshots of web pages, presentations, o
 - Test command: `cargo test`
 - Coverage command: `cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100`
 - Coverage is measured as lines, functions and **regions** (llvm-cov has no branch/statement metric; regions are stricter). All three must be 100%.
+- The 100% applies to production code only. Test-only code is not measured, using cargo-llvm-cov's default exclusions: put unit tests in a sibling `<module>_tests.rs` file (`#[cfg(test)] #[path = "<module>_tests.rs"] mod tests;`), test helpers and fakes under `src/tests/`, and integration tests in `tests/`. Never name production code `*_tests.rs` or put it under a `tests/` directory. (User decision "1B", 2026-12-11.)
 
 ## Coverage
 
