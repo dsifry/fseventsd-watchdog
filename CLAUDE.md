@@ -243,7 +243,11 @@ Development patterns and standards are documented in `guides/`:
      Use `bd create "<title>" --type decision -d "<rationale>"` to record decisions
      persistently in the beads database with rationale tracking — these survive compaction and are available across sessions. -->
 
+- Where the plan's wording and a Confirmed decision in the spec (`docs/superpowers/specs/*-design.md`, Confirmed section) disagree, the Confirmed decision governs. (A plan paraphrase contradicted C7 in WU-9 and cost a review round.)
+
 ## Notes
+
+- **Safety (from `docs/brief.md`):** agents never run `scripts/install.sh`, `scripts/uninstall.sh`, `sudo`, or `launchctl bootstrap`/`bootout`; installing needs the user's sudo, so the agent writes the installer but never runs it. Tests that run the daemon or `--check` assert `geteuid() != 0` first, and tests only signal processes they spawned (or their own process group).
 
 <!-- Add project-specific notes, conventions, or constraints here.
      Examples: "Always use server components for data fetching",
