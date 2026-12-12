@@ -1,0 +1,11 @@
+[package]
+name = "fseventsd-watchdog"
+version = "0.1.0"
+edition = "2024"
+description = "Restarts macOS fseventsd when its event table overflows or its memory footprint stays too large"
+
+[lib]
+name = "fseventsd_watchdog"
+
+[dependencies]
+libc = "0.2.191"

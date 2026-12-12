@@ -53,6 +53,7 @@ Use the `visual-review` skill to take screenshots of web pages, presentations, o
 - Test command: `cargo test`
 - Coverage command: `cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-regions 100`
 - Coverage is measured as lines, functions and **regions** (llvm-cov has no branch/statement metric; regions are stricter). All three must be 100%.
+- The 100% applies to production code only. Test-only code is not measured, using cargo-llvm-cov's default exclusions: put unit tests in a sibling `<module>_tests.rs` file (`#[cfg(test)] #[path = "<module>_tests.rs"] mod tests;`), test helpers and fakes under `src/tests/`, and integration tests in `tests/`. Never name production code `*_tests.rs` or put it under a `tests/` directory. (User decision "1B", 2026-12-11.)
 
 ## Coverage
 
@@ -242,7 +243,11 @@ Development patterns and standards are documented in `guides/`:
      Use `bd create "<title>" --type decision -d "<rationale>"` to record decisions
      persistently in the beads database with rationale tracking — these survive compaction and are available across sessions. -->
 
+- Where the plan's wording and a Confirmed decision in the spec (`docs/superpowers/specs/*-design.md`, Confirmed section) disagree, the Confirmed decision governs. (A plan paraphrase contradicted C7 in WU-9 and cost a review round.)
+
 ## Notes
+
+- **Safety (from `docs/brief.md`):** agents never run `scripts/install.sh`, `scripts/uninstall.sh`, `sudo`, or `launchctl bootstrap`/`bootout`; installing needs the user's sudo, so the agent writes the installer but never runs it. Tests that run the daemon or `--check` assert `geteuid() != 0` first, and tests only signal processes they spawned (or their own process group).
 
 <!-- Add project-specific notes, conventions, or constraints here.
      Examples: "Always use server components for data fetching",

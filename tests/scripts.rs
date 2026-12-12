@@ -1,0 +1,2029 @@
+//! Static checks of the installer, the uninstaller, the LaunchDaemon
+//! plist and the README.
+//!
+//! Nothing here installs anything. The tests only read the files, ask
+//! `bash -n` whether the scripts parse, and ask `plutil` (and
+//! `shellcheck`, when it is installed) to check them. They never run
+//! the scripts, `sudo` or `launchctl`.
+//!
+//! A few tests do run shell code: the scripts' small functions that ask
+//! launchd whether the job is loaded, copied out of the script with
+//! `/bin/launchctl` and `/bin/sleep` replaced by fakes (see
+//! `run_job_functions`, which refuses to run anything else).
+
+use fseventsd_watchdog::config::PRODUCTION;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Command;
+
+/// Where the installed binary lives (plan, Global Constraints). It is
+/// not in `Config` because the daemon never needs its own path.
+const BINARY_PATH: &str = "/usr/local/libexec/fseventsd-watchdog";
+/// The directory the binary is installed into.
+const BINARY_DIR: &str = "/usr/local/libexec";
+/// The directory launchd reads system daemons from.
+const PLIST_DIR: &str = "/Library/LaunchDaemons";
+
+const PLIST: &str = "launchd/local.fseventsd-watchdog.plist";
+const INSTALL: &str = "scripts/install.sh";
+const UNINSTALL: &str = "scripts/uninstall.sh";
+const README: &str = "README.md";
+
+/// System tools the scripts may only call by absolute path.
+const SYSTEM_TOOLS: &[&str] = &[
+    "sudo",
+    "launchctl",
+    "install",
+    "mv",
+    "rm",
+    "cp",
+    "chown",
+    "chmod",
+    "mkdir",
+    "rmdir",
+    "stat",
+    "ls",
+    "sleep",
+    "awk",
+    "grep",
+    "tail",
+    "cat",
+    "dirname",
+    "plutil",
+    "test",
+    "fseventsd-watchdog",
+];
+
+fn repo_path(relative: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
+}
+
+fn read(relative: &str) -> String {
+    let path = repo_path(relative);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// The plist path the scripts must use: the launchd directory plus the
+/// production label.
+fn plist_path() -> String {
+    format!("{PLIST_DIR}/{}.plist", PRODUCTION.own_label)
+}
+
+/// What the shell is reading at one point in a line.
+enum Context {
+    /// Inside double quotes: text, except that `$(` starts a command.
+    Double,
+    /// Inside single quotes: text only.
+    Single,
+    /// Inside `$( ... )`, with the number of open inner parentheses.
+    Command(u32),
+}
+
+/// One script line with everything the shell would not run removed:
+/// whole-line comments and the text inside quotes. What is left is the
+/// commands and their unquoted words, so `echo "sudo ..."` does not
+/// count as a use of sudo, while the command inside `"$(...)"` does.
+fn code_of(line: &str) -> String {
+    if line.trim_start().starts_with('#') {
+        return String::new();
+    }
+    let mut code = String::new();
+    let mut stack: Vec<Context> = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match stack.last_mut() {
+            Some(Context::Single) => {
+                if c == '\'' {
+                    stack.pop();
+                }
+            }
+            Some(Context::Double) => {
+                if c == '"' {
+                    stack.pop();
+                } else if c == '$' && chars.peek() == Some(&'(') {
+                    chars.next();
+                    stack.push(Context::Command(0));
+                    code.push(' ');
+                }
+            }
+            Some(Context::Command(depth)) if c == '(' => {
+                *depth += 1;
+                code.push(c);
+            }
+            Some(Context::Command(depth)) if c == ')' => {
+                if *depth == 0 {
+                    stack.pop();
+                    code.push(' ');
+                } else {
+                    *depth -= 1;
+                    code.push(c);
+                }
+            }
+            Some(Context::Command(_)) | None => match c {
+                '"' => stack.push(Context::Double),
+                '\'' => stack.push(Context::Single),
+                _ => code.push(c),
+            },
+        }
+    }
+    code
+}
+
+#[test]
+fn code_of_keeps_commands_and_drops_quoted_text() {
+    assert_eq!(code_of("  # sudo rm"), "");
+    assert_eq!(code_of("echo \"sudo rm\" 'sudo' x"), "echo   x");
+    assert_eq!(
+        code_of("a=\"$(/bin/ls -l \"${d}\")\" || die \"no\""),
+        "a= /bin/ls -l   || die "
+    );
+    assert_eq!(code_of("n=\"$((n - 1))\""), "n= (n - 1) ");
+    assert_eq!(code_of("x=$y"), "x=$y");
+    assert_eq!(code_of("die \"it's ${x}\""), "die ");
+}
+
+/// The 1-based numbers of the lines whose code (see `code_of`) contains
+/// `needle`.
+fn code_lines_with(script: &str, needle: &str) -> Vec<usize> {
+    script
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| code_of(line).contains(needle))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// The 1-based numbers of the lines that contain `needle` anywhere
+/// (quoted or not), comments excluded.
+fn lines_with(script: &str, needle: &str) -> Vec<usize> {
+    script
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| !line.trim_start().starts_with('#') && line.contains(needle))
+        .map(|(i, _)| i + 1)
+        .collect()
+}
+
+/// The single line number where `needle` appears, or a panic that names
+/// the needle.
+fn only_line(script: &str, needle: &str) -> usize {
+    let found = lines_with(script, needle);
+    assert_eq!(found.len(), 1, "expected exactly one line with `{needle}`");
+    found[0]
+}
+
+/// The value of a `readonly NAME="value"` line.
+fn constant(script: &str, name: &str) -> String {
+    let prefix = format!("readonly {name}=\"");
+    let values: Vec<&str> = script
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .collect();
+    assert_eq!(values.len(), 1, "expected exactly one `{prefix}...\"` line");
+    values[0]
+        .strip_suffix('"')
+        .unwrap_or_else(|| panic!("`{name}` line must end with a quote"))
+        .to_string()
+}
+
+/// The line number of the installer's real `cargo build --release`.
+fn build_line(install: &str) -> usize {
+    let found = code_lines_with(install, "cargo build --release");
+    assert_eq!(found.len(), 1, "expected exactly one cargo build line");
+    found[0]
+}
+
+/// The installer's one `sudo` line that needs no password and gives no
+/// rights: `sudo -k` forgets a saved password. It runs before the
+/// build; every other `sudo` line comes after it.
+const DROP_SUDO_TICKET: &str = "/usr/bin/sudo -k";
+
+/// The line number of the installer's first `sudo` that acts as root
+/// (so not the `sudo -k` line).
+fn first_root_sudo(install: &str) -> usize {
+    let lines: Vec<&str> = install.lines().collect();
+    code_lines_with(install, "sudo")
+        .into_iter()
+        .find(|&n| lines[n - 1].trim() != DROP_SUDO_TICKET)
+        .expect("the installer must use sudo")
+}
+
+/// The body of the shell function `name`: the lines after `name() {`
+/// up to the closing `}` in the first column.
+fn function_body(script: &str, name: &str) -> String {
+    let start = only_line(script, &format!("{name}() {{"));
+    script
+        .lines()
+        .skip(start)
+        .take_while(|line| *line != "}")
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Runs `plutil -extract <key> raw` on the plist. `Err` carries
+/// plutil's message when the key is missing.
+fn plist_value(key: &str) -> Result<String, String> {
+    let out = Command::new("/usr/bin/plutil")
+        .args(["-extract", key, "raw", "-o", "-"])
+        .arg(repo_path(PLIST))
+        .output()
+        .expect("run plutil");
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+#[test]
+fn scripts_parse() {
+    for script in [INSTALL, UNINSTALL] {
+        let out = Command::new("/bin/bash")
+            .arg("-n")
+            .arg(repo_path(script))
+            .output()
+            .expect("run bash -n");
+        assert!(
+            out.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn scripts_are_executable_bash() {
+    for script in [INSTALL, UNINSTALL] {
+        let mode = std::fs::metadata(repo_path(script))
+            .unwrap_or_else(|e| panic!("stat {script}: {e}"))
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o111, "{script} must be executable");
+        assert_eq!(mode & 0o022, 0, "{script} must not be group/other writable");
+        assert!(
+            read(script).starts_with("#!/bin/bash\n"),
+            "{script} must start with #!/bin/bash"
+        );
+    }
+}
+
+#[test]
+fn scripts_pass_shellcheck() {
+    let found = Command::new("shellcheck").arg("--version").output();
+    if found.is_err() {
+        eprintln!("shellcheck is not installed; skipping (it is optional)");
+        return;
+    }
+    for script in [INSTALL, UNINSTALL] {
+        let out = Command::new("shellcheck")
+            .args(["--shell=bash", "--severity=style"])
+            .arg(repo_path(script))
+            .output()
+            .expect("run shellcheck");
+        assert!(
+            out.status.success(),
+            "{script}:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+#[test]
+fn scripts_are_strict_and_use_absolute_tools() {
+    for script in [INSTALL, UNINSTALL] {
+        let text = read(script);
+        let strict = only_line(&text, "set -euo pipefail");
+        let first_code = text
+            .lines()
+            .position(|line| !code_of(line).trim().is_empty())
+            .expect("script has code")
+            + 1;
+        assert_eq!(strict, first_code, "{script}: strict mode must come first");
+
+        for (i, line) in text.lines().enumerate() {
+            let code = code_of(line);
+            for token in code.split(|c: char| c.is_whitespace() || "();|&!{}".contains(c)) {
+                assert!(
+                    !SYSTEM_TOOLS.contains(&token),
+                    "{script}:{}: `{token}` must be called by absolute path",
+                    i + 1
+                );
+                assert!(
+                    token != "eval" && token != "curl" && token != "source" && token != ".",
+                    "{script}:{}: `{token}` is not allowed",
+                    i + 1
+                );
+            }
+            // Every variable use is quoted: once quoted text is removed,
+            // no `$` may be left (`$?` and `$1`-style uses are quoted too).
+            assert!(
+                !code.contains('$'),
+                "{script}:{}: unquoted expansion in `{line}`",
+                i + 1
+            );
+        }
+        assert!(!text.contains("curl"), "{script} must not mention curl");
+        assert!(!text.contains("eval"), "{script} must not mention eval");
+    }
+}
+
+#[test]
+fn plist_lints() {
+    let out = Command::new("/usr/bin/plutil")
+        .arg("-lint")
+        .arg(repo_path(PLIST))
+        .output()
+        .expect("run plutil");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn plist_values() {
+    let value = |key: &str| plist_value(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+    assert_eq!(value("Label"), "local.fseventsd-watchdog");
+    assert_eq!(value("RunAtLoad"), "true");
+    assert_eq!(value("KeepAlive"), "true");
+    assert_eq!(value("ProcessType"), "Interactive");
+    assert_eq!(value("ExitTimeOut"), "60");
+    assert_eq!(value("StandardOutPath"), "/var/log/fseventsd-watchdog.log");
+    assert_eq!(
+        value("StandardErrorPath"),
+        "/var/log/fseventsd-watchdog.log"
+    );
+    assert_eq!(value("ProgramArguments.0"), BINARY_PATH);
+    // For an array, `raw` prints the number of elements.
+    assert_eq!(value("ProgramArguments"), "1");
+    assert!(plist_value("ProgramArguments.1").is_err());
+}
+
+#[test]
+fn plist_has_only_the_expected_keys() {
+    // An allow-list: a key such as Nice, LowPriorityIO, UserName,
+    // EnvironmentVariables or WatchPaths must not slip in unnoticed.
+    let text = read(PLIST);
+    let mut keys: Vec<&str> = text
+        .split("<key>")
+        .skip(1)
+        .map(|rest| rest.split("</key>").next().expect("closing tag"))
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "ExitTimeOut",
+            "KeepAlive",
+            "Label",
+            "ProcessType",
+            "ProgramArguments",
+            "RunAtLoad",
+            "StandardErrorPath",
+            "StandardOutPath",
+        ]
+    );
+}
+
+#[test]
+fn paths_match_production() {
+    // The plist.
+    let value = |key: &str| plist_value(key).unwrap_or_else(|e| panic!("{key}: {e}"));
+    assert_eq!(value("Label"), PRODUCTION.own_label);
+    assert_eq!(value("StandardOutPath"), PRODUCTION.log_file);
+    assert_eq!(value("StandardErrorPath"), PRODUCTION.log_file);
+    assert_eq!(
+        PLIST,
+        format!("launchd/{}.plist", PRODUCTION.own_label),
+        "the plist file is named after the label"
+    );
+
+    // The scripts.
+    let install = read(INSTALL);
+    let uninstall = read(UNINSTALL);
+    for (name, script) in [(INSTALL, &install), (UNINSTALL, &uninstall)] {
+        assert_eq!(constant(script, "LABEL"), PRODUCTION.own_label, "{name}");
+        assert_eq!(constant(script, "BIN_DST"), BINARY_PATH, "{name}");
+        assert_eq!(constant(script, "PLIST_DST"), plist_path(), "{name}");
+        assert_eq!(constant(script, "LOG_FILE"), PRODUCTION.log_file, "{name}");
+        // launchctl is called by the same absolute path the daemon uses.
+        assert!(
+            !code_lines_with(script, &format!("{} ", PRODUCTION.launchctl)).is_empty(),
+            "{name} must call {}",
+            PRODUCTION.launchctl
+        );
+        // The temp names sit in the same directories as their targets,
+        // so the final `mv` is a rename, and they are the same in both
+        // scripts, so uninstall removes what a failed install left.
+        let bin_tmp = constant(script, "BIN_TMP");
+        let plist_tmp = constant(script, "PLIST_TMP");
+        assert_eq!(bin_tmp, format!("{BINARY_DIR}/.fseventsd-watchdog.new"));
+        assert_eq!(
+            plist_tmp,
+            format!("{PLIST_DIR}/.{}.new", PRODUCTION.own_label)
+        );
+        assert!(!plist_tmp.ends_with(".plist"), "launchd must not load it");
+    }
+    assert_eq!(constant(&install, "BIN_DIR"), BINARY_DIR);
+    assert_eq!(constant(&install, "PLIST_DIR"), PLIST_DIR);
+    // The lock folder, as the daemon makes it. The uninstaller only
+    // names it (to say that it is kept); see
+    // uninstall_never_touches_the_lock.
+    assert_eq!(constant(&uninstall, "LOCK_DIR"), PRODUCTION.lock_dir);
+    assert_eq!(PRODUCTION.lock_dir, "/var/run/fseventsd-watchdog");
+    assert_eq!(PRODUCTION.lock_name, "lock");
+
+    // The hint the daemon prints names the installer by this path.
+    assert!(repo_path(INSTALL).is_file());
+}
+
+#[test]
+fn install_sudo_only_after_build() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let build = build_line(&install);
+    let sudo = code_lines_with(&install, "sudo");
+    assert!(!sudo.is_empty(), "the installer must use sudo");
+    // The only sudo before the build is the one that forgets a saved
+    // password. It runs nothing as root.
+    let before: Vec<usize> = sudo.iter().copied().filter(|&n| n < build).collect();
+    assert_eq!(before.len(), 1, "sudo lines before the build: {before:?}");
+    assert_eq!(lines[before[0] - 1], DROP_SUDO_TICKET);
+    let first_root = first_root_sudo(&install);
+    assert!(
+        first_root > build,
+        "first sudo as root (line {first_root}) must come after the build (line {build})"
+    );
+    // Every use is the absolute path.
+    assert_eq!(sudo, code_lines_with(&install, "/usr/bin/sudo "));
+    // The build itself never runs under sudo.
+    assert!(!code_of(lines[build - 1]).contains("sudo"));
+}
+
+#[test]
+fn install_forgets_a_saved_sudo_password_before_the_build() {
+    // A saved password (sudo keeps one for a few minutes) would let
+    // anything the build runs become root without asking.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let drop = only_line(&install, DROP_SUDO_TICKET);
+    assert_eq!(lines[drop - 1], DROP_SUDO_TICKET, "exactly this, alone");
+    let build = build_line(&install);
+    assert!(
+        drop < build,
+        "sudo -k (line {drop}) must come before the build"
+    );
+    // No command that could save a password again sits in between: the
+    // password is first asked for after the build.
+    assert_eq!(
+        first_root_sudo(&install),
+        only_line(&install, "/usr/bin/sudo -v")
+    );
+    assert!(only_line(&install, "/usr/bin/sudo -v") > build);
+    // It is announced like every other sudo line.
+    assert!(
+        lines[drop - 2].trim_start().starts_with("step \""),
+        "{}",
+        lines[drop - 2]
+    );
+    assert!(lines[drop - 2].contains("sudo -k"));
+    // And it comes after the guards, so a refused run changes nothing.
+    assert!(code_lines_with(&install, "-eq 0 ]")[0] < drop);
+    assert!(code_lines_with(&install, "[ -t 0 ]")[0] < drop);
+}
+
+#[test]
+fn install_never_installs_a_stale_build() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let build = build_line(&install);
+
+    // BUILT is where cargo writes for the host with these flags ...
+    only_line(
+        &install,
+        "readonly BUILT=\"${REPO_DIR}/target/release/fseventsd-watchdog\"",
+    );
+    assert!(lines[build - 1].contains("--target-dir \"${REPO_DIR}/target\""));
+    assert!(lines[build - 1].contains("--locked"));
+    assert!(
+        !lines[build - 1].contains("--target "),
+        "no explicit target: BUILT is the host path"
+    );
+    // ... and the environment cannot send the build somewhere else.
+    let unset = only_line(&install, "unset CARGO_BUILD_TARGET");
+    assert_eq!(lines[unset - 1], "unset CARGO_BUILD_TARGET");
+    assert!(unset < build);
+
+    // The previous output is removed first, as the user, so a file at
+    // BUILT after the build was made by this build.
+    let remove = only_line(&install, "/bin/rm -f \"${BUILT}\"");
+    assert!(
+        lines[remove - 1].starts_with("/bin/rm -f \"${BUILT}\" || die \""),
+        "{}",
+        lines[remove - 1]
+    );
+    assert!(!lines[remove - 1].contains("sudo"));
+    assert!(remove < build);
+    assert!(
+        (remove..build).all(|n| !code_of(lines[n - 1]).contains("exit")
+            && !lines[n - 1].trim_start().starts_with("if ")),
+        "nothing may skip the build after the old output is removed"
+    );
+
+    // After the build a missing output is refused, and the message
+    // names the likely cause.
+    let missing = only_line(&install, "die \"the build did not produce ${BUILT}");
+    assert!(missing > build);
+    assert!(
+        lines[missing - 1].contains("build.target"),
+        "{}",
+        lines[missing - 1]
+    );
+    assert!(
+        lines[missing - 2].contains("! -e \"${BUILT}\"")
+            && lines[missing - 2].contains("! -L \"${BUILT}\""),
+        "{}",
+        lines[missing - 2]
+    );
+    // The built file is run and copied only after that check.
+    let version = only_line(&install, "\"${BUILT}\" --version");
+    let copy = only_line(&install, "\"${BUILT}\" \"${BIN_TMP}\"");
+    assert!(missing < version && version < copy);
+    // Nothing else can put a file at BUILT: no copy, move or link.
+    for tool in ["/bin/cp", "/bin/ln", "ln "] {
+        assert!(code_lines_with(&install, tool).is_empty(), "{tool}");
+    }
+}
+
+#[test]
+fn install_refuses_symlinked_sources() {
+    // Root copies two files out of the user's repository. It must not
+    // follow a link there.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let body = function_body(&install, "require_plain_file");
+    let link = body
+        .find("if [ -L \"${path}\" ]; then")
+        .expect("symlink check");
+    let plain = body
+        .find("if [ ! -f \"${path}\" ]; then")
+        .expect("file check");
+    assert!(link < plain, "the symlink check comes first");
+    assert_eq!(
+        body.matches("die \"").count(),
+        2,
+        "each check refuses:\n{body}"
+    );
+    assert!(body[link..plain].contains("die \"${path} is a symlink"));
+    assert!(body[plain..].contains("die \"${path} is missing or is not an ordinary file"));
+
+    let first_root = first_root_sudo(&install);
+    for (source, copy) in [
+        (
+            "${BUILT}",
+            "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 \"${BUILT}\" \"${BIN_TMP}\"",
+        ),
+        (
+            "${PLIST_SRC}",
+            "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0644 \"${PLIST_SRC}\" \"${PLIST_TMP}\"",
+        ),
+    ] {
+        let checks = lines_with(&install, &format!("require_plain_file \"{source}\""));
+        assert_eq!(
+            checks.len(),
+            2,
+            "{source}: early, and right before the copy"
+        );
+        // Early: before the password is asked for and anything changes.
+        assert!(checks[0] < first_root, "{source}");
+        // Right before the copy: the line directly above it.
+        let copy_line = only_line(&install, copy);
+        assert_eq!(checks[1] + 1, copy_line, "{source}");
+        for n in &checks {
+            assert_eq!(
+                lines[n - 1],
+                format!("require_plain_file \"{source}\""),
+                "unconditional"
+            );
+        }
+    }
+    // These are the only two files root reads from the repository.
+    for line in code_lines_with(&install, "/usr/bin/sudo ") {
+        let text = lines[line - 1];
+        if text.contains("${BUILT}")
+            || text.contains("${PLIST_SRC}")
+            || text.contains("${REPO_DIR}")
+        {
+            assert!(text.contains("/usr/bin/install -o root -g wheel"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn install_marks_the_change_before_stopping_the_old_job() {
+    // Control-C during the wait for the old job (up to 70 s) must still
+    // end with a plain statement of whether a watchdog is running.
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let changing = only_line(&install, "changing=1");
+    assert_eq!(lines[changing - 1], "changing=1", "unconditional");
+    let bootouts = lines_with(&install, "/bin/launchctl bootout");
+    let first_bootout = bootouts
+        .iter()
+        .copied()
+        .find(|&n| !lines[n - 1].contains("step \""))
+        .expect("a bootout line");
+    let wait = only_line(&install, "wait_until_unloaded || die");
+    assert!(changing < first_bootout && first_bootout < wait);
+    // It is cleared only once the new job is started.
+    let bootstrap = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootstrap system \"${PLIST_DST}\"",
+    );
+    let cleared = lines_with(&install, "changing=0");
+    assert_eq!(cleared.len(), 2, "the initial value, and after bootstrap");
+    assert!(cleared[0] < changing && cleared[1] > bootstrap);
+
+    // The exit handler asks launchd, and says what is true either way.
+    let body = function_body(&install, "on_exit");
+    // (Three answers: see `install_exit_handler_never_guesses_and_never_dies`
+    // for the third, "could not tell".)
+    let asked = body.find("    query_job\n").expect("asks launchd");
+    let if_loaded = body[asked..].find("      loaded)").expect("loaded") + asked;
+    let if_absent = body[if_loaded..].find("      absent)").expect("absent") + if_loaded;
+    let otherwise = body[if_absent..].find("      *)").expect("unknown") + if_absent;
+    let loaded = &body[if_loaded..if_absent];
+    let unloaded = &body[if_absent..otherwise];
+    assert!(!body[otherwise..].contains("NOT running"), "{body}");
+    assert!(
+        loaded.contains("still has a watchdog job loaded"),
+        "{loaded}"
+    );
+    assert!(loaded.contains("--check"), "{loaded}");
+    assert!(!loaded.contains("NOT running"), "{loaded}");
+    assert!(
+        unloaded.contains("The watchdog is NOT running."),
+        "{unloaded}"
+    );
+    assert!(body.contains("[ \"${code}\" -ne 0 ] && [ \"${changing}\" -eq 1 ]"));
+}
+
+#[test]
+fn install_final_error_names_the_actual_cause() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let outer = only_line(
+        &install,
+        "if [ \"${check_ok}\" -ne 1 ] || [ \"${saw_start}\" -ne 1 ]; then",
+    );
+    let inner = only_line(&install, "  if [ \"${check_ok}\" -ne 1 ]; then");
+    assert_eq!(inner, outer + 1);
+    let tail = &lines[inner..];
+    let other = tail.iter().position(|l| *l == "  else").expect("else");
+    let end = tail.iter().position(|l| *l == "  fi").expect("fi");
+    assert!(other < end);
+    let check_failed = tail[..other].join("\n");
+    let no_start_line = tail[other..end].join("\n");
+    // A failed health check: its FAIL lines are on the screen.
+    assert!(
+        check_failed.contains("lines marked FAIL above"),
+        "{check_failed}"
+    );
+    // A passed health check has no FAIL lines to point at.
+    assert!(!no_start_line.contains("FAIL"), "{no_start_line}");
+    assert!(
+        no_start_line.contains("the health check passed"),
+        "{no_start_line}"
+    );
+    assert!(no_start_line.contains("no start line"), "{no_start_line}");
+    assert!(no_start_line.contains("\"${LOG_FILE}\""), "{no_start_line}");
+    assert!(
+        no_start_line.contains("\"${START_WAIT_SECONDS}\""),
+        "{no_start_line}"
+    );
+    // Both end in exit 1.
+    assert_eq!(lines[inner + end + 1].trim(), "exit 1");
+    only_line(&install, "lines marked FAIL above");
+}
+
+#[test]
+fn install_has_euid_and_tty_guards() {
+    for script in [INSTALL, UNINSTALL] {
+        let text = read(script);
+        let first_sudo = code_lines_with(&text, "sudo")[0];
+        let limit = if script == INSTALL {
+            build_line(&text)
+        } else {
+            first_sudo
+        };
+
+        let euid = code_lines_with(&text, "-eq 0 ]");
+        assert_eq!(euid.len(), 1, "{script}: one EUID check");
+        assert!(
+            text.lines()
+                .nth(euid[0] - 1)
+                .unwrap()
+                .contains("\"${EUID}\" -eq 0 ]")
+        );
+        assert!(euid[0] < limit, "{script}: EUID check comes first");
+
+        let tty = code_lines_with(&text, "[ -t 0 ]");
+        assert_eq!(tty.len(), 1, "{script}: one terminal check");
+        assert!(tty[0] < limit, "{script}: terminal check comes first");
+
+        // Each guard refuses: the lines right after it say why and exit.
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines[euid[0]].trim_start().starts_with("die \""),
+            "{script}"
+        );
+        assert!(lines[tty[0]].trim_start().starts_with("die \""), "{script}");
+        assert!(lines[euid[0]].contains("it asks for sudo when needed"));
+        assert!(lines[tty[0]].contains("sudo needs a terminal"));
+    }
+    assert!(read(INSTALL).contains("run as yourself from Terminal; it asks for sudo when needed"));
+}
+
+#[test]
+fn install_refuses_directories_others_can_write() {
+    let install = read(INSTALL);
+    // The check itself: a real directory, owned by root, not writable
+    // by group or others, with no ACL entry that allows anything.
+    for needle in [
+        "require_root_only_dir() {",
+        "/usr/bin/stat -f '%u %Lp %HT' \"${dir}\"",
+        "[ \"${kind}\" = \"Directory\" ] || die",
+        "[ \"${owner}\" = \"0\" ] || die",
+        "?[2367]? | ??[2367]) die",
+        "/bin/ls -lde \"${dir}\"",
+        "*\" allow \"*) die",
+    ] {
+        only_line(&install, needle);
+    }
+    // A mode that is not three octal digits is refused, not skipped.
+    let shape = only_line(&install, "[0-7][0-7][0-7]) ;;");
+    assert!(install.lines().nth(shape).unwrap().contains("*) die"));
+
+    // Both install directories and every parent are checked before the
+    // first sudo: the ones that always exist in one loop, and
+    // /usr/local (which a fresh Mac may not have) right after it, when
+    // it is there.
+    let first_sudo = first_root_sudo(&install);
+    let parents = only_line(
+        &install,
+        "for dir in \"/\" \"/usr\" \"/Library\" \"${PLIST_DIR}\"; do",
+    );
+    assert!(parents < first_sudo);
+    assert!(
+        install
+            .lines()
+            .nth(parents)
+            .unwrap()
+            .contains("require_root_only_dir \"${dir}\"")
+    );
+    assert_eq!(constant(&install, "USR_LOCAL"), "/usr/local");
+    assert_eq!(
+        format!("{}/libexec", constant(&install, "USR_LOCAL")),
+        BINARY_DIR,
+        "/usr/local is the folder right above the binary's"
+    );
+    let local_checks = lines_with(&install, "require_root_only_dir \"${USR_LOCAL}\"");
+    assert_eq!(
+        local_checks.len(),
+        2,
+        "before sudo when present, and after it may have been created"
+    );
+    assert!(parents < local_checks[0] && local_checks[0] < first_sudo);
+    assert_eq!(
+        install.lines().nth(local_checks[0] - 2).unwrap(),
+        "if [ -e \"${USR_LOCAL}\" ] || [ -L \"${USR_LOCAL}\" ]; then",
+        "a symlink there is checked (and refused), not taken for missing"
+    );
+
+    // The binary's directory may have to be created first, so it is
+    // checked (again) after that and before anything is written to it.
+    let checks = lines_with(&install, "require_root_only_dir \"${BIN_DIR}\"");
+    assert_eq!(checks.len(), 2, "before sudo when present, and after mkdir");
+    assert!(checks[0] < first_sudo);
+    let created = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${BIN_DIR}\"",
+    );
+    assert!(created < checks[1]);
+
+    // A missing /usr/local is created by root, as root:wheel 0755, and
+    // only after the folders above it (/ and /usr) passed the check.
+    // It is then checked like one that was already there, before
+    // anything is created inside it.
+    let local_created = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${USR_LOCAL}\"",
+    );
+    assert_eq!(
+        install.lines().nth(local_created - 3).unwrap(),
+        "if [ ! -e \"${USR_LOCAL}\" ]; then"
+    );
+    assert!(parents < local_created && first_sudo < local_created);
+    assert!(local_created < local_checks[1] && local_checks[1] < created);
+    assert_eq!(
+        install.lines().nth(local_checks[1] - 1).unwrap(),
+        "require_root_only_dir \"${USR_LOCAL}\"",
+        "the check after creating is unconditional"
+    );
+
+    // Nothing is stopped or written before the last check.
+    let last_check = checks[1];
+    for effect in [
+        "bootout",
+        "bootstrap",
+        "/bin/mv",
+        "/bin/rm",
+        "\"${BUILT}\" \"${BIN_TMP}\"",
+    ] {
+        for line in lines_with(&install, effect) {
+            let text = install.lines().nth(line - 1).unwrap();
+            if text.contains("step \"") {
+                continue;
+            }
+            // The one exception: before building, the installer removes
+            // its own previous build output, as the user, inside the
+            // repository (see install_never_installs_a_stale_build).
+            if text.starts_with("/bin/rm -f \"${BUILT}\" || die \"") {
+                continue;
+            }
+            assert!(
+                line > last_check,
+                "`{effect}` (line {line}) must come after the directory checks"
+            );
+        }
+    }
+}
+
+#[test]
+fn install_refuses_odd_destinations() {
+    // An existing destination that is a symlink or a directory would
+    // make `mv` do something other than replace a file.
+    let install = read(INSTALL);
+    only_line(&install, "require_file_or_absent() {");
+    let first_sudo = first_root_sudo(&install);
+    for dest in ["${BIN_DST}", "${PLIST_DST}"] {
+        let line = only_line(&install, &format!("require_file_or_absent \"{dest}\""));
+        assert!(line < first_sudo);
+    }
+}
+
+#[test]
+fn install_stops_the_old_job_by_plist_path() {
+    let install = read(INSTALL);
+    let by_path = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    // The fallback by label exists only for a job whose plist is gone
+    // or was loaded from somewhere else, and comes after the path form.
+    let by_label = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout \"system/${LABEL}\"",
+    );
+    assert!(by_path < by_label);
+    // It waits until launchd no longer knows the job before replacing files.
+    let wait = only_line(&install, "wait_until_unloaded || die");
+    let copy = only_line(&install, "\"${BUILT}\" \"${BIN_TMP}\"");
+    assert!(wait < copy);
+}
+
+#[test]
+fn install_binary_goes_to_temp_name_then_mv() {
+    let install = read(INSTALL);
+    let copy = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 \"${BUILT}\" \"${BIN_TMP}\"",
+    );
+    let rename = only_line(
+        &install,
+        "/usr/bin/sudo /bin/mv -f \"${BIN_TMP}\" \"${BIN_DST}\"",
+    );
+    assert!(copy < rename);
+
+    let plist_copy = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0644 \"${PLIST_SRC}\" \"${PLIST_TMP}\"",
+    );
+    let plist_rename = only_line(
+        &install,
+        "/usr/bin/sudo /bin/mv -f \"${PLIST_TMP}\" \"${PLIST_DST}\"",
+    );
+    assert!(rename < plist_copy && plist_copy < plist_rename);
+
+    // Nothing else writes the destinations: the only `install` and `mv`
+    // lines are the ones above plus the creation of the two folders
+    // that may be missing (/usr/local and the binary's folder in it).
+    let made_dirs: Vec<usize> = ["${USR_LOCAL}", "${BIN_DIR}"]
+        .iter()
+        .map(|dir| {
+            only_line(
+                &install,
+                &format!("/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"{dir}\""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        code_lines_with(&install, "/usr/bin/install "),
+        [made_dirs[0], made_dirs[1], copy, plist_copy]
+    );
+    assert_eq!(code_lines_with(&install, "/bin/mv ").len(), 2);
+    assert!(code_lines_with(&install, "/bin/cp ").is_empty());
+    assert!(code_lines_with(&install, "chmod").is_empty());
+    assert!(code_lines_with(&install, "chown").is_empty());
+
+    // The job is started from the installed plist, after both renames.
+    let bootstrap = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootstrap system \"${PLIST_DST}\"",
+    );
+    assert!(plist_rename < bootstrap);
+}
+
+#[test]
+fn install_says_plainly_when_the_watchdog_is_not_running() {
+    let install = read(INSTALL);
+    // A failed bootstrap ends the script with an error ...
+    let bootstrap = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootstrap system \"${PLIST_DST}\"",
+    );
+    let line = install.lines().nth(bootstrap - 1).unwrap();
+    assert!(
+        line.trim_start().starts_with("if ! /usr/bin/sudo "),
+        "{line}"
+    );
+    assert!(
+        install
+            .lines()
+            .nth(bootstrap)
+            .unwrap()
+            .trim_start()
+            .starts_with("die \"launchctl bootstrap failed")
+    );
+    // ... and the exit handler adds the plain statement.
+    only_line(&install, "trap on_exit EXIT");
+    only_line(&install, "The watchdog is NOT running.");
+}
+
+#[test]
+fn install_runs_check_by_full_path_and_fails_with_it() {
+    let install = read(INSTALL);
+    let bootstrap = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootstrap system \"${PLIST_DST}\"",
+    );
+    let wait = only_line(&install, "index($0, \" start \")");
+    let check = only_line(&install, "if /usr/bin/sudo \"${BIN_DST}\" --check; then");
+    assert!(bootstrap < wait && wait < check);
+    // The readiness wait is ten one-second tries.
+    only_line(&install, "readonly START_WAIT_SECONDS=10");
+
+    // After the check, a failure (or a missing start line) exits 1.
+    let lines: Vec<&str> = install.lines().collect();
+    let tail = lines[check..].join("\n");
+    assert!(tail.contains("\"${check_ok}\" -ne 1 ] || [ \"${saw_start}\" -ne 1 ]"));
+    assert!(tail.contains("exit 1"));
+    assert_eq!(lines.last().copied(), Some("exit 0"));
+
+    // The summary names the binary, the log, --check and the uninstaller.
+    for needle in [
+        "'Program:      %s\\n' \"${BIN_DST}\"",
+        "'Log file:     %s\\n' \"${LOG_FILE}\"",
+        "'Health check: sudo %s --check\\n' \"${BIN_DST}\"",
+        "'Uninstall:    %s/scripts/uninstall.sh\\n' \"${REPO_DIR}\"",
+    ] {
+        assert!(tail.contains(needle), "summary must have {needle}");
+    }
+}
+
+#[test]
+fn install_echoes_each_step() {
+    let install = read(INSTALL);
+    // Every line that runs sudo is announced by a `step` line first,
+    // with no other sudo line in between that has its own purpose.
+    let steps = lines_with(&install, "step \"");
+    for sudo in code_lines_with(&install, "/usr/bin/sudo ") {
+        let line = install.lines().nth(sudo - 1).unwrap();
+        // Read-only helpers (the log wait) are announced by their caller.
+        if line.contains("/usr/bin/awk") {
+            continue;
+        }
+        let before = steps.iter().rev().find(|&&s| s < sudo);
+        let gap = sudo - before.copied().unwrap_or(0);
+        assert!(
+            before.is_some() && gap <= 4,
+            "line {sudo} runs sudo without a `step` just before it"
+        );
+    }
+}
+
+/// The files the uninstaller removes, as its two lists name them.
+const UNINSTALL_FILES: &str = "\"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"";
+
+#[test]
+fn uninstall_removes_binary_and_plist_and_keeps_log() {
+    let uninstall = read(UNINSTALL);
+    // Stops the job by plist path first.
+    let by_path = only_line(
+        &uninstall,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    let wait = only_line(&uninstall, "wait_until_unloaded || die");
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    assert!(by_path < wait && wait < removal);
+
+    // One loop removes exactly these files, and nothing else is
+    // removed: there is one `rm` in the whole script, no `rmdir`, and
+    // nothing recursive.
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    assert!(wait < list && list < removal);
+    assert_eq!(code_lines_with(&uninstall, "/bin/rm "), [removal]);
+    assert_eq!(code_lines_with(&uninstall, "rmdir"), Vec::<usize>::new());
+    assert!(!uninstall.contains("rm -r"), "no recursive removal");
+    assert!(!uninstall.contains("rm -fr"), "no recursive removal");
+    assert!(!uninstall.contains("rm -R"), "no recursive removal");
+    for line in uninstall.lines() {
+        if line.contains("for path in")
+            || line.contains("plan_removal \"")
+            || code_of(line).contains("/bin/rm")
+        {
+            assert!(!line.contains("LOG_FILE"), "the log must be kept: {line}");
+        }
+    }
+    // It says where the kept log is.
+    only_line(&uninstall, "printf 'Kept the log: %s\\n' \"${LOG_FILE}\"");
+
+    // Idempotent: a path that is not there is skipped (dangling
+    // symlinks count as there), and the job is only stopped when
+    // launchd knows it.
+    only_line(&uninstall, "[ -e \"${1}\" ] || [ -L \"${1}\" ]");
+    let exists = lines_with(&uninstall, "if path_exists \"${path}\"; then");
+    assert_eq!(exists.len(), 2, "once when planning, once to verify");
+    assert!(exists[0] < removal && removal < exists[1]);
+    assert!(function_body(&uninstall, "plan_removal").contains(lines[exists[0] - 1]));
+    let loaded = lines_with(&uninstall, "if job_loaded_or_die \"");
+    assert!(!loaded.is_empty() && loaded[0] < by_path);
+    // It verifies the result instead of assuming it.
+    let still = only_line(&uninstall, "die \"${path} is still there\"");
+    assert_eq!(still, exists[1] + 1);
+    assert_eq!(uninstall.lines().last(), Some("exit 0"));
+}
+
+#[test]
+fn uninstall_never_touches_the_lock() {
+    // A watchdog started by hand holds the lock file open. If the
+    // uninstaller unlinked it, the next install would lock a new file
+    // at the same path and two watchdogs would run. So the lock file
+    // and its folder stay; macOS clears /var/run at boot, and an empty
+    // lock file does not stop the next install from taking the lock.
+    let uninstall = read(UNINSTALL);
+    for gone in ["LOCK_FILE", "root_path_exists", "rmdir"] {
+        assert!(!uninstall.contains(gone), "`{gone}` must be gone");
+    }
+    // The lock folder is named in three places only: its constant, the
+    // question whether it is there, and the line that says it is kept.
+    // None of them runs anything as root.
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let uses: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("LOCK_DIR"))
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            "readonly LOCK_DIR=\"/var/run/fseventsd-watchdog\"",
+            "if path_exists \"${LOCK_DIR}\"; then",
+            "  printf 'Kept the lock folder: %s\\n' \"${LOCK_DIR}\"",
+        ]
+    );
+    // Nothing under /var/run is ever handed to a command: the only
+    // mention outside comments is that constant.
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with('#') || line.starts_with("readonly LOCK_DIR=") {
+            continue;
+        }
+        assert!(!line.contains("/var/run"), "line {}: {line}", i + 1);
+    }
+    // The kept folder is reported after the removals, next to the log.
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    let kept = only_line(&uninstall, "printf 'Kept the lock folder: %s\\n'");
+    assert!(removal < kept);
+    // The summary says why it is kept and that it is harmless.
+    let said = lines[kept..kept + 3].join("\n");
+    assert!(said.contains("clears it"), "{said}");
+    assert!(said.contains("installing again"), "{said}");
+
+    // The README says the same.
+    let readme = read(README);
+    assert!(readme.contains("leaves the lock folder"), "README");
+    assert!(
+        !readme.contains("the launchd job file and the lock folder. It keeps"),
+        "README must not say the lock folder is removed"
+    );
+}
+
+// ---- Folders are checked before root deletes anything in them ----------
+//
+// `sudo rm <path>` resolves every folder in the path as root. If someone
+// else can change one of those folders, they can point the path at
+// another file. So the uninstaller applies the installer's check (a
+// real directory, owned by root, not writable by group or others, no
+// ACL entry that allows anything) to every folder above each file it
+// is about to remove, before it stops or removes anything.
+
+/// The functions of the folder check, in the order they are defined.
+const DIR_FUNCTIONS: &[&str] = &[
+    "die",
+    "path_exists",
+    "require_root_only_dir",
+    "require_root_only_parents",
+    "plan_removal",
+    "planned",
+];
+
+/// One folder the fake `stat`/`ls` describe as something other than a
+/// plain root-only directory.
+struct OddDir<'a> {
+    path: &'a str,
+    /// What `stat -f '%u %Lp %HT'` prints; `None`: `stat` fails.
+    stat: Option<&'a str>,
+    /// The extra `ls -lde` line (an ACL entry), if any.
+    acl: Option<&'a str>,
+}
+
+/// Runs `tail` in a fresh bash that has the uninstaller's folder-check
+/// functions defined, with `/usr/bin/stat` and `/bin/ls` replaced by
+/// fakes. The fakes describe every folder as `0 755 Directory` with no
+/// ACL, except `odd`. Each fake `stat` call is noted on stderr as
+/// `stat <path>`.
+///
+/// Panics instead of running if anything but shell builtins, the fakes
+/// and the copied functions would run.
+fn run_dir_functions(odd: Option<&OddDir<'_>>, tail: &str) -> ShellRun {
+    let script = read(UNINSTALL);
+    let mut copied = String::new();
+    let list = "planned_files=\":\"";
+    let found = script.lines().filter(|line| *line == list).count();
+    assert_eq!(found, 1, "one top-level `{list}` line");
+    copied += &format!("{list}\n");
+    let refusal = only_line(&script, "readonly REFUSAL=");
+    copied += script.lines().nth(refusal - 1).unwrap();
+    copied += "\n";
+    for name in DIR_FUNCTIONS {
+        copied += &function_text(&script, name);
+    }
+    let copied = copied
+        .replace("/usr/bin/stat", "fake_stat")
+        .replace("/bin/ls", "fake_ls");
+    for line in copied.lines() {
+        let code = code_of(line);
+        assert!(
+            !code.contains('/') && !code.contains("sudo"),
+            "refusing to run `{line}`"
+        );
+    }
+
+    let (odd_path, odd_stat, odd_acl) = match odd {
+        Some(dir) => (
+            dir.path,
+            match dir.stat {
+                Some(text) => format!("printf '%s\\n' '{text}'"),
+                None => "return 1".to_owned(),
+            },
+            dir.acl.unwrap_or(""),
+        ),
+        None => ("no such folder", "return 1".to_owned(), ""),
+    };
+    let program = format!(
+        r#"set -euo pipefail
+fake_stat() {{
+  if [ "$#" -ne 3 ] || [ "${{1}}" != "-f" ] || [ "${{2}}" != "%u %Lp %HT" ]; then
+    exit 97
+  fi
+  printf 'stat %s\n' "${{3}}" >&2
+  case "${{3}}" in
+    '{odd_path}') {odd_stat} ;;
+    *) printf '0 755 Directory\n' ;;
+  esac
+}}
+fake_ls() {{
+  if [ "$#" -ne 2 ] || [ "${{1}}" != "-lde" ]; then
+    exit 97
+  fi
+  printf 'drwxr-xr-x  6 root  wheel  192 Dec  5 07:14 %s\n' "${{2}}"
+  case "${{2}}" in
+    '{odd_path}') printf '%s\n' '{odd_acl}' ;;
+  esac
+}}
+{copied}
+{tail}
+"#
+    );
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&program)
+        .env_clear()
+        .output()
+        .expect("run bash");
+    ShellRun {
+        code: out.status.code(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// The folders the fake `stat` was asked about, in order.
+fn stat_calls(run: &ShellRun) -> Vec<&str> {
+    run.err
+        .lines()
+        .filter_map(|line| line.strip_prefix("stat "))
+        .collect()
+}
+
+const CHECK_BINARY: &str =
+    "require_root_only_parents \"/usr/local/libexec/fseventsd-watchdog\"\necho after";
+
+#[test]
+fn uninstall_checks_every_folder_above_a_file_from_the_root_down() {
+    let run = run_dir_functions(None, CHECK_BINARY);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
+    );
+    assert_eq!(
+        stat_calls(&run),
+        ["/", "/usr", "/usr/local", "/usr/local/libexec"]
+    );
+
+    let plist = "require_root_only_parents \"/Library/LaunchDaemons/x.plist\"\necho after";
+    let run = run_dir_functions(None, plist);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
+    );
+    assert_eq!(
+        stat_calls(&run),
+        ["/", "/Library", "/Library/LaunchDaemons"]
+    );
+}
+
+#[test]
+fn uninstall_refuses_each_kind_of_folder_others_could_change() {
+    let uninstall = read(UNINSTALL);
+    let refusal = constant(&uninstall, "REFUSAL");
+    assert_eq!(refusal, "nothing was stopped or removed");
+    let acl = Some(" 0: user:someone allow add_file,add_subdirectory");
+    // (what is wrong, stat output, ACL line, the words of the refusal)
+    let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+        (
+            "a symlink",
+            Some("0 755 Symbolic Link"),
+            None,
+            "is not a plain directory (it is: Symbolic Link)",
+        ),
+        (
+            "an ordinary file",
+            Some("0 644 Regular File"),
+            None,
+            "is not a plain directory (it is: Regular File)",
+        ),
+        (
+            "owned by a user",
+            Some("501 755 Directory"),
+            None,
+            "is not owned by root (owner uid 501)",
+        ),
+        (
+            "group-writable",
+            Some("0 775 Directory"),
+            None,
+            "is writable by its group or by everyone (mode 775)",
+        ),
+        (
+            "world-writable",
+            Some("0 757 Directory"),
+            None,
+            "is writable by its group or by everyone (mode 757)",
+        ),
+        (
+            "a mode that is not three digits",
+            Some("0 1777 Directory"),
+            None,
+            "cannot read the permissions of",
+        ),
+        (
+            "an ACL entry that allows",
+            Some("0 755 Directory"),
+            acl,
+            "has an access-control entry that allows other users in",
+        ),
+        ("cannot be inspected", None, None, "cannot inspect"),
+    ];
+    // Wherever in the path the odd folder is: the top, the middle, or
+    // the folder the file is in.
+    let chain = ["/", "/usr", "/usr/local", "/usr/local/libexec"];
+    for (depth, path) in chain.iter().enumerate() {
+        for (name, stat, acl, words) in cases {
+            let odd = OddDir {
+                path,
+                stat: *stat,
+                acl: *acl,
+            };
+            let run = run_dir_functions(Some(&odd), CHECK_BINARY);
+            let what = format!("{path} {name}: {run:?}");
+            assert_eq!(run.code, Some(1), "{what}");
+            assert_eq!(run.out, "", "nothing after the refusal may run: {what}");
+            let error = run
+                .err
+                .lines()
+                .find(|line| line.starts_with("ERROR: "))
+                .unwrap_or_else(|| panic!("no error line: {what}"));
+            assert!(error.contains(words), "{what}");
+            assert!(error.contains(path), "the folder is named: {what}");
+            assert!(
+                error.ends_with(&format!("; {refusal}")),
+                "says that nothing was done: {what}"
+            );
+            // It stops at the first folder that fails.
+            assert_eq!(stat_calls(&run), chain[..=depth], "{what}");
+        }
+    }
+}
+
+#[test]
+fn uninstall_and_install_use_the_same_folder_check() {
+    let install = read(INSTALL);
+    let uninstall = read(UNINSTALL);
+    assert_eq!(
+        function_text(&uninstall, "require_root_only_dir"),
+        function_text(&install, "require_root_only_dir"),
+        "one check, word for word, in both scripts"
+    );
+    // Each script ends the refusal in its own words.
+    assert_eq!(constant(&install, "REFUSAL"), "refusing to install");
+    let body = function_body(&install, "require_root_only_dir");
+    assert_eq!(body.matches("die \"").count(), 7, "{body}");
+    assert_eq!(
+        body.matches("; ${REFUSAL}\"").count(),
+        7,
+        "every refusal ends with it: {body}"
+    );
+}
+
+/// A new, empty directory for one test, and its path without symlinks.
+fn scratch_dir(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("fsw-scripts-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let dir = dir.canonicalize().expect("canonical scratch dir");
+    let text = dir.to_str().expect("utf-8 path").to_owned();
+    assert!(!text.contains('\''), "the path is put in single quotes");
+    text
+}
+
+/// A shell line that prints `name` if `planned` says the file is listed.
+fn say_if_planned(path: &str, name: &str) -> String {
+    format!("if planned '{path}'; then echo {name}; fi\n")
+}
+
+#[test]
+fn uninstall_plans_only_files_that_exist_under_checked_folders() {
+    let dir = scratch_dir("plan");
+    let present = format!("{dir}/present");
+    let dangling = format!("{dir}/dangling");
+    let absent = format!("{dir}/absent");
+    std::fs::write(&present, "").unwrap();
+    std::os::unix::fs::symlink(format!("{dir}/nowhere"), &dangling).unwrap();
+
+    // A file that is not there: skipped quietly, without looking at
+    // any folder, and not listed.
+    let tail = format!(
+        "plan_removal '{absent}'\n{}echo after",
+        say_if_planned(&absent, "absent")
+    );
+    let run = run_dir_functions(None, &tail);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
+    );
+    assert_eq!(run.err, "", "no folder is looked at for an absent file");
+
+    // Files that are there (a dangling symlink counts) are listed after
+    // every folder above them passed; the absent one between them is not.
+    let tail = format!(
+        "plan_removal '{present}' '{absent}' '{dangling}'\n{}{}{}{}echo after",
+        say_if_planned(&present, "present"),
+        say_if_planned(&absent, "absent"),
+        say_if_planned(&dangling, "dangling"),
+        // Only whole paths match, never a prefix of one.
+        say_if_planned(&format!("{dir}/pres"), "prefix"),
+    );
+    let run = run_dir_functions(None, &tail);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "present\ndangling\nafter\n"),
+        "{run:?}"
+    );
+    let calls = stat_calls(&run);
+    assert_eq!(calls.first(), Some(&"/"));
+    assert_eq!(calls.last(), Some(&dir.as_str()));
+    assert_eq!(calls.iter().filter(|c| **c == dir).count(), 2, "{calls:?}");
+
+    // A folder above an existing file fails the check: the script
+    // stops there. Nothing is listed, and nothing after it runs.
+    for odd_path in [dir.as_str(), "/"] {
+        let odd = OddDir {
+            path: odd_path,
+            stat: Some("501 755 Directory"),
+            acl: None,
+        };
+        let run = run_dir_functions(Some(&odd), &tail);
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(run.out, "", "{run:?}");
+        assert!(
+            run.err.contains(&format!(
+                "ERROR: {odd_path} is not owned by root (owner uid 501); nothing was stopped or removed\n"
+            )),
+            "{run:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninstall_checks_folders_before_it_stops_or_removes_anything() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+
+    // The plan: every file the uninstaller may remove, looked at once,
+    // before anything is changed.
+    let plan = only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
+    assert_eq!(lines[plan - 1], format!("plan_removal {UNINSTALL_FILES}"));
+    let start = only_line(&uninstall, "removed=0");
+    let first_ask = main_flow_questions(&uninstall)[0];
+    assert!(plan < start && start < first_ask);
+    // No root command runs before the plan, so "nothing was stopped or
+    // removed" is true when a folder is refused.
+    let sudo_lines = code_lines_with(&uninstall, "/usr/bin/sudo ");
+    assert!(!sudo_lines.is_empty());
+    for n in &sudo_lines {
+        assert!(plan < *n, "line {n}: sudo before the folder check");
+    }
+
+    // In the plan, a file is listed only after its folders passed.
+    let body = function_body(&uninstall, "plan_removal");
+    let body_lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let exists = body_lines
+        .iter()
+        .position(|l| *l == "if path_exists \"${path}\"; then")
+        .expect("looks whether the file is there");
+    assert_eq!(
+        body_lines[exists + 1..exists + 4],
+        [
+            "require_root_only_parents \"${path}\"",
+            "planned_files=\"${planned_files}${path}:\"",
+            "fi"
+        ]
+    );
+    assert_eq!(lines_with(&uninstall, "planned_files=\"").len(), 2);
+
+    // The removal loop goes over the same files, and removes one only
+    // if the plan listed it: a file that appeared later, under folders
+    // nobody checked, is left alone.
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    assert_eq!(lines[list], "  if planned \"${path}\"; then");
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    assert!(list < removal);
+    let guard_end = list
+        + 1
+        + lines[list + 1..]
+            .iter()
+            .position(|l| *l == "  fi")
+            .expect("end of the planned block");
+    assert!(removal < guard_end, "the rm is inside the planned block");
+    assert_eq!(lines[guard_end + 1], "done");
+}
+
+#[test]
+fn readme_covers_the_required_items() {
+    let readme = read(README);
+    for needle in [
+        // What it does and why.
+        "event table has grown too large",
+        "1 GiB",
+        // Install from Terminal, not through an agent.
+        "./scripts/install.sh",
+        "Terminal",
+        "not through an AI agent",
+        // --check and when to run it.
+        "sudo /usr/local/libexec/fseventsd-watchdog --check",
+        "after a macOS update",
+        "feels slow",
+        // Background Items notice.
+        "Background Items Added",
+        "Login Items & Extensions",
+        // Restart cost.
+        "Time Machine",
+        "rescan",
+        // How to judge success.
+        "restart reason=warning",
+        "restarted",
+        // Manual run while the watchdog is running.
+        "already running",
+        // Unsigned local build.
+        "not signed",
+        // Uninstall.
+        "./scripts/uninstall.sh",
+        // The files it installs.
+        BINARY_PATH,
+        PRODUCTION.log_file,
+        PRODUCTION.lock_dir,
+        // The lock folder is new at every boot.
+        "recreates it at every boot",
+    ] {
+        assert!(readme.contains(needle), "README must mention `{needle}`");
+    }
+    assert!(readme.contains(&plist_path()));
+}
+
+// ---- Is the job loaded? Three answers, not two ------------------------
+//
+// `launchctl print system/<label>` exits 0 for a loaded job and 113 for
+// a label launchd does not know. Any other status is a failure of the
+// question itself, and must never be read as "not loaded": the scripts
+// would then replace or remove the files of a job that is still loaded.
+
+/// The scripts' functions that ask launchd about the job, in the order
+/// they are defined. Only these (plus the installer's `on_exit`) are
+/// ever run by a test.
+const JOB_FUNCTIONS: &[&str] = &[
+    "die",
+    "query_job",
+    "job_loaded_or_die",
+    "wait_until_unloaded",
+    "die_not_unloaded",
+];
+
+/// Statuses `launchctl print` could give other than 0 (loaded) and 113
+/// (no such job): ordinary failures, the neighbours of 113, "cannot
+/// run", and "killed by a signal".
+const UNCLEAR_STATUSES: &[u8] = &[1, 2, 3, 5, 37, 64, 112, 114, 125, 126, 127, 137, 143, 255];
+
+/// The shell function `name` as the script has it, whole: from the
+/// line that is exactly `name() {` to the closing `}` in the first
+/// column.
+fn function_text(script: &str, name: &str) -> String {
+    let opening = format!("{name}() {{");
+    let starts: Vec<usize> = script
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| *line == opening)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(starts.len(), 1, "expected exactly one `{opening}` line");
+    let body: Vec<&str> = script
+        .lines()
+        .skip(starts[0] + 1)
+        .take_while(|line| *line != "}")
+        .collect();
+    format!("{opening}\n{}\n}}\n", body.join("\n"))
+}
+
+/// What a `run_job_functions` shell did.
+#[derive(Debug)]
+struct ShellRun {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+/// Runs `tail` in a fresh bash that has the script's job functions
+/// (and `extra` ones) defined, with `/bin/launchctl` replaced by a fake
+/// that exits with `statuses` in turn (the last repeating) and
+/// `/bin/sleep` by a counter. The fake counts its calls in `calls`, the
+/// sleeps are counted in `sleeps`.
+///
+/// Panics instead of running if anything but shell builtins, the fakes
+/// and the copied functions would run.
+fn run_job_functions(relative: &str, extra: &[&str], statuses: &[u8], tail: &str) -> ShellRun {
+    let script = read(relative);
+    let mut copied = String::new();
+    for exact in ["job_state=\"unknown\"", "launchctl_status=0"] {
+        let found = script.lines().filter(|line| *line == exact).count();
+        assert_eq!(found, 1, "{relative}: one top-level `{exact}` line");
+        copied += &format!("{exact}\n");
+    }
+    let no_such_job = only_line(&script, "readonly LAUNCHCTL_NO_SUCH_JOB=");
+    copied += script.lines().nth(no_such_job - 1).unwrap();
+    copied += "\n";
+    for name in JOB_FUNCTIONS.iter().chain(extra) {
+        copied += &function_text(&script, name);
+    }
+    let copied = copied
+        .replace("/bin/launchctl", "fake_launchctl")
+        .replace("/bin/sleep", "fake_sleep");
+    for line in copied.lines() {
+        let code = code_of(line).replace(">/dev/null", "");
+        assert!(
+            !code.contains('/') && !code.contains("sudo"),
+            "{relative}: refusing to run `{line}`"
+        );
+    }
+
+    let statuses: Vec<String> = statuses.iter().map(u8::to_string).collect();
+    let program = format!(
+        r#"set -euo pipefail
+readonly LABEL="test.label"
+readonly UNLOAD_WAIT_SECONDS=3
+readonly BIN_DST="/nonexistent/fseventsd-watchdog"
+statuses=({statuses})
+calls=0
+sleeps=0
+fake_launchctl() {{
+  if [ "$#" -ne 2 ] || [ "${{1}}" != "print" ] || [ "${{2}}" != "system/test.label" ]; then
+    exit 97
+  fi
+  local i="${{calls}}"
+  calls="$((calls + 1))"
+  if [ "${{i}}" -ge "${{#statuses[@]}}" ]; then
+    i="$((${{#statuses[@]}} - 1))"
+  fi
+  return "${{statuses[${{i}}]}}"
+}}
+fake_sleep() {{
+  sleeps="$((sleeps + 1))"
+}}
+{copied}
+{tail}
+"#,
+        statuses = statuses.join(" ")
+    );
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&program)
+        .env_clear()
+        .output()
+        .expect("run bash");
+    ShellRun {
+        code: out.status.code(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn job_query_has_three_answers() {
+    for script in [INSTALL, UNINSTALL] {
+        let show = "query_job\nprintf '%s %s\\n' \"${job_state}\" \"${launchctl_status}\"";
+        let run = run_job_functions(script, &[], &[0], show);
+        assert_eq!(run.out, "loaded 0\n", "{script}: {run:?}");
+        let run = run_job_functions(script, &[], &[113], show);
+        assert_eq!(run.out, "absent 113\n", "{script}: {run:?}");
+        for &status in UNCLEAR_STATUSES {
+            let run = run_job_functions(script, &[], &[status], show);
+            assert_eq!(run.out, format!("unknown {status}\n"), "{script}: {run:?}");
+            assert_eq!(run.code, Some(0), "{script}: asking never ends the script");
+        }
+        // An earlier answer never stands in for a failed question.
+        let twice = format!("query_job\n{show}");
+        for first in [0, 113] {
+            let run = run_job_functions(script, &[], &[first, 5], &twice);
+            assert_eq!(run.out, "unknown 5\n", "{script}: {run:?}");
+        }
+    }
+}
+
+#[test]
+fn only_one_place_asks_launchd_and_only_one_decides() {
+    for name in [INSTALL, UNINSTALL] {
+        let script = read(name);
+        // The one `launchctl print`, inside `query_job`, keeping its
+        // exit status.
+        let asks = code_lines_with(&script, "launchctl print");
+        assert_eq!(asks.len(), 1, "{name}");
+        let ask =
+            "  /bin/launchctl print \"system/${LABEL}\" >/dev/null 2>&1 || launchctl_status=\"$?\"";
+        assert_eq!(script.lines().nth(asks[0] - 1), Some(ask), "{name}");
+        let body = function_body(&script, "query_job");
+        assert!(body.contains(ask), "{name}");
+        // Exactly one line can say "loaded" and one "absent", each for
+        // one exact status; everything else is "unknown".
+        only_line(&script, "readonly LAUNCHCTL_NO_SUCH_JOB=113");
+        let loaded = only_line(&script, "job_state=\"loaded\"");
+        let absent = only_line(&script, "job_state=\"absent\"");
+        let lines: Vec<&str> = script.lines().collect();
+        assert_eq!(
+            lines[loaded - 1],
+            "    0) job_state=\"loaded\" ;;",
+            "{name}"
+        );
+        assert_eq!(
+            lines[absent - 1],
+            "    \"${LAUNCHCTL_NO_SUCH_JOB}\") job_state=\"absent\" ;;",
+            "{name}"
+        );
+        assert_eq!(lines[absent], "    *) job_state=\"unknown\" ;;", "{name}");
+        assert!(body.contains(lines[loaded - 1]) && body.contains(lines[absent - 1]));
+
+        // The old yes/no question is gone, and nothing uses the exit
+        // status of `query_job` as an answer: every call is a plain
+        // statement, followed by a look at `job_state`.
+        assert!(!script.contains("job_loaded;"), "{name}");
+        assert!(!script.contains("job_loaded()"), "{name}");
+        let callers: &[&str] = if name == INSTALL {
+            &["job_loaded_or_die", "wait_until_unloaded", "on_exit"]
+        } else {
+            &["job_loaded_or_die", "wait_until_unloaded"]
+        };
+        let calls: Vec<usize> = lines_with(&script, "query_job")
+            .into_iter()
+            .filter(|&n| lines[n - 1] != "query_job() {")
+            .collect();
+        assert_eq!(calls.len(), callers.len(), "{name}: {calls:?}");
+        for (call, caller) in calls.iter().zip(callers) {
+            assert_eq!(lines[call - 1].trim(), "query_job", "{name}:{call}");
+            let body = function_body(&script, caller);
+            assert!(body.contains("query_job\n"), "{name}: {caller}");
+        }
+        // `job_state` is read only by those callers and by the message
+        // for a wait that gave up; the main flow never reads it.
+        for n in lines_with(&script, "${job_state}") {
+            let inside = callers
+                .iter()
+                .chain(&["die_not_unloaded"])
+                .any(|f| function_body(&script, f).contains(lines[n - 1]));
+            assert!(inside, "{name}:{n} reads job_state outside the helpers");
+        }
+    }
+}
+
+#[test]
+fn main_flow_stops_when_launchd_gives_no_clear_answer() {
+    let branch = "if job_loaded_or_die \"x\"; then echo yes; else echo no; fi\necho after";
+    for script in [INSTALL, UNINSTALL] {
+        let run = run_job_functions(script, &[], &[0], branch);
+        assert_eq!((run.code, run.out.as_str()), (Some(0), "yes\nafter\n"));
+        let run = run_job_functions(script, &[], &[113], branch);
+        assert_eq!((run.code, run.out.as_str()), (Some(0), "no\nafter\n"));
+        for &status in UNCLEAR_STATUSES {
+            let tail = branch.replace("\"x\"", "\"Nothing was changed.\"");
+            let run = run_job_functions(script, &[], &[status], &tail);
+            assert_eq!(run.code, Some(1), "{script}: {run:?}");
+            assert_eq!(run.out, "", "{script}: neither branch may run: {run:?}");
+            assert_eq!(
+                run.err,
+                format!(
+                    "ERROR: cannot tell whether the watchdog is loaded: \
+                     /bin/launchctl print system/test.label failed with status {status} \
+                     (0 means loaded, 113 means not loaded). Nothing was changed. \
+                     Run this again.\n"
+                )
+                .replace("/bin/launchctl", "fake_launchctl"),
+                "{script}"
+            );
+        }
+    }
+}
+
+/// The lines of the main flow (not inside a function, not a comment)
+/// that ask whether the job is loaded.
+fn main_flow_questions(script: &str) -> Vec<usize> {
+    lines_with(script, "job_loaded_or_die")
+        .into_iter()
+        .filter(|&n| !script.lines().nth(n - 1).unwrap().ends_with("() {"))
+        .collect()
+}
+
+#[test]
+fn install_main_flow_asks_through_the_fail_closed_helper() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let asks = main_flow_questions(&install);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        lines[asks[0] - 1],
+        "if job_loaded_or_die \"The installed watchdog was not stopped and no files were replaced.\"; then"
+    );
+    assert_eq!(
+        lines[asks[1] - 1],
+        "  if job_loaded_or_die \"The installed watchdog may have been stopped just now; no files were replaced.\"; then"
+    );
+    // Both come before anything is replaced; the first before any
+    // bootout, the second between the two bootouts.
+    let by_path = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    let by_label = only_line(
+        &install,
+        "/usr/bin/sudo /bin/launchctl bootout \"system/${LABEL}\"",
+    );
+    let wait = only_line(
+        &install,
+        "  wait_until_unloaded || die_not_unloaded \"no files were replaced\"",
+    );
+    let first_copy = only_line(
+        &install,
+        "/usr/bin/sudo /bin/rm -f \"${BIN_TMP}\" \"${PLIST_TMP}\"",
+    );
+    assert!(asks[0] < by_path && by_path < asks[1] && asks[1] < by_label);
+    assert!(by_label < wait && wait < first_copy);
+    // What the first message says is true: no root command between
+    // `changing=1` and the question.
+    let changing = only_line(&install, "changing=1");
+    assert_eq!(asks[0], changing + 1);
+}
+
+#[test]
+fn uninstall_main_flow_asks_through_the_fail_closed_helper() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let asks = main_flow_questions(&uninstall);
+    assert_eq!(asks.len(), 2, "{asks:?}");
+    assert_eq!(
+        lines[asks[0] - 1],
+        "if job_loaded_or_die \"Nothing was changed.\"; then"
+    );
+    assert_eq!(
+        lines[asks[1] - 1],
+        "  if job_loaded_or_die \"The watchdog may have been stopped just now; no files were removed.\"; then"
+    );
+    let by_path = only_line(
+        &uninstall,
+        "/usr/bin/sudo /bin/launchctl bootout system \"${PLIST_DST}\"",
+    );
+    let by_label = only_line(
+        &uninstall,
+        "/usr/bin/sudo /bin/launchctl bootout \"system/${LABEL}\"",
+    );
+    let wait = only_line(
+        &uninstall,
+        "  wait_until_unloaded || die_not_unloaded \"no files were removed\"",
+    );
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    assert!(asks[0] < by_path && by_path < asks[1] && asks[1] < by_label);
+    assert!(by_label < wait && wait < removal);
+    // "Nothing was changed" is true: the first question is the first
+    // thing the main flow does after `removed=0`, before any root
+    // command runs.
+    let start = only_line(&uninstall, "removed=0");
+    let between: Vec<&str> = lines[start..asks[0] - 1]
+        .iter()
+        .copied()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(between, Vec::<&str>::new());
+    let first_sudo_run = code_lines_with(&uninstall, "/usr/bin/sudo ")
+        .into_iter()
+        .find(|&n| n > start)
+        .expect("a sudo line in the main flow");
+    assert!(asks[0] < first_sudo_run);
+}
+
+#[test]
+fn waiting_for_the_job_to_go_never_takes_a_failure_for_gone() {
+    let wait = "if wait_until_unloaded; then echo gone; else echo \"gave up ${job_state}\"; fi\n\
+                echo \"calls=${calls} sleeps=${sleeps}\"";
+    for script in [INSTALL, UNINSTALL] {
+        // Loaded, loaded, then launchd no longer knows it.
+        let run = run_job_functions(script, &[], &[0, 0, 113], wait);
+        assert_eq!(run.out, "gone\ncalls=3 sleeps=2\n", "{script}: {run:?}");
+        // Already gone: no waiting.
+        let run = run_job_functions(script, &[], &[113], wait);
+        assert_eq!(run.out, "gone\ncalls=1 sleeps=0\n", "{script}: {run:?}");
+        for &status in UNCLEAR_STATUSES {
+            // A failed question is asked again, not taken for "gone".
+            let run = run_job_functions(script, &[], &[status, 0, status, 113], wait);
+            assert_eq!(run.out, "gone\ncalls=4 sleeps=3\n", "{script}: {run:?}");
+            // And if it keeps failing, the wait gives up within its
+            // bound (UNLOAD_WAIT_SECONDS is 3 here).
+            let run = run_job_functions(script, &[], &[status], wait);
+            assert_eq!(
+                run.out, "gave up unknown\ncalls=4 sleeps=3\n",
+                "{script}: {run:?}"
+            );
+        }
+        let run = run_job_functions(script, &[], &[0], wait);
+        assert_eq!(run.out, "gave up loaded\ncalls=4 sleeps=3\n", "{script}");
+    }
+}
+
+#[test]
+fn a_wait_that_gave_up_says_which_way_and_stops() {
+    for (script, unchanged) in [
+        (INSTALL, "no files were replaced"),
+        (UNINSTALL, "no files were removed"),
+    ] {
+        let tail = format!("wait_until_unloaded || die_not_unloaded \"{unchanged}\"\necho after");
+        let run = run_job_functions(script, &[], &[0], &tail);
+        assert_eq!((run.code, run.out.as_str()), (Some(1), ""), "{script}");
+        assert_eq!(
+            run.err,
+            format!("ERROR: the watchdog is still loaded after 3 s; {unchanged}\n"),
+            "{script}"
+        );
+        let run = run_job_functions(script, &[], &[0, 71], &tail);
+        assert_eq!((run.code, run.out.as_str()), (Some(1), ""), "{script}");
+        assert_eq!(
+            run.err,
+            format!(
+                "ERROR: cannot tell whether the watchdog has stopped: after 3 s \
+                 fake_launchctl print system/test.label still fails with status 71 \
+                 (0 means loaded, 113 means not loaded); {unchanged}. Run this again.\n"
+            ),
+            "{script}"
+        );
+        let run = run_job_functions(script, &[], &[5, 113], &tail);
+        assert_eq!(
+            (run.code, run.out.as_str()),
+            (Some(0), "after\n"),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn install_exit_handler_never_guesses_and_never_dies() {
+    let install = read(INSTALL);
+    // Static: inside the handler there is no second `die` or `exit`,
+    // and it does not use the helper that can die.
+    let body = function_body(&install, "on_exit");
+    for line in body.lines() {
+        let code = code_of(line);
+        assert!(!code.contains("die"), "{line}");
+        assert!(!code.contains("exit"), "{line}");
+        assert!(!code.contains("job_loaded_or_die"), "{line}");
+    }
+
+    // Run it as the trap would: the script is ending with status 3,
+    // part-way through the change.
+    let tail = "changing=1\nfail() { return 3; }\nfail || on_exit\necho \"after $?\"";
+    let run = run_job_functions(INSTALL, &["on_exit"], &[0], tail);
+    assert_eq!((run.code, run.out.as_str()), (Some(0), "after 0\n"));
+    assert!(run.err.contains("launchd still has a watchdog job loaded"));
+    assert!(!run.err.contains("NOT running"), "{}", run.err);
+
+    let run = run_job_functions(INSTALL, &["on_exit"], &[113], tail);
+    assert_eq!((run.code, run.out.as_str()), (Some(0), "after 0\n"));
+    assert_eq!(
+        run.err,
+        "\nThe watchdog is NOT running.\nFix the problem above and run ./scripts/install.sh again.\n"
+    );
+
+    for &status in UNCLEAR_STATUSES {
+        let run = run_job_functions(INSTALL, &["on_exit"], &[status], tail);
+        assert_eq!(
+            (run.code, run.out.as_str()),
+            (Some(0), "after 0\n"),
+            "the handler must return, not die: {run:?}"
+        );
+        assert_eq!(
+            run.err,
+            format!(
+                "\nThe install did not finish, and it could not tell whether a watchdog is running\n\
+                 (fake_launchctl print system/test.label failed with status {status}).\n\
+                 To find out, run: sudo /nonexistent/fseventsd-watchdog --check\n\
+                 To finish the install, run ./scripts/install.sh again.\n"
+            )
+        );
+    }
+
+    // Outside the change, or on success, it says nothing and asks nothing.
+    for quiet in [
+        "changing=0\nfail() { return 3; }\nfail || on_exit\necho \"calls=${calls}\"",
+        "changing=1\ntrue\non_exit\necho \"calls=${calls}\"",
+    ] {
+        let run = run_job_functions(INSTALL, &["on_exit"], &[5], quiet);
+        assert_eq!((run.out.as_str(), run.err.as_str()), ("calls=0\n", ""));
+    }
+}
+
+#[test]
+fn the_job_function_harness_refuses_real_commands() {
+    // The guard in `run_job_functions`: a copied line that would run a
+    // real program is refused. (`code_of` is what it relies on.)
+    for line in [
+        "  /usr/bin/sudo /bin/rm -f x",
+        "  x=\"$(/bin/ls)\"",
+        "  sudo true",
+    ] {
+        let code = code_of(line).replace(">/dev/null", "");
+        assert!(code.contains('/') || code.contains("sudo"), "{line}");
+    }
+    let harmless =
+        code_of("  fake_launchctl print \"system/${LABEL}\" >/dev/null 2>&1 || s=\"$?\"")
+            .replace(">/dev/null", "");
+    assert!(!harmless.contains('/') && !harmless.contains("sudo"));
+}
