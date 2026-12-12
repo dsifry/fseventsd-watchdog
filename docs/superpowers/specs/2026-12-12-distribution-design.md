@@ -133,8 +133,8 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
 - The plist's `ProgramArguments` becomes `/Library/PrivilegedHelperTools/fseventsd-watchdog`.
   (`Config` has no field for the watchdog's own path; label, plist path, log and lock unchanged.)
 - The user-facing hint in `src/types.rs:89` ("reinstall with scripts/install.sh") becomes
-  route-neutral: "the watchdog must run as root; reinstall it from
-  https://dsifry.github.io/fseventsd-watchdog/ or the README". The three test copies of the string
+  route-neutral and leads with the common fix: "the watchdog must run as root: run it with sudo, or
+  reinstall it from https://dsifry.github.io/fseventsd-watchdog/". The three test copies of the string
   change with it.
 - `scripts/install.sh`: destination and temp names move; the root-only check covers `/`,
   `/Library`, `/Library/PrivilegedHelperTools` and `/Library/LaunchDaemons`. A missing
@@ -217,9 +217,12 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   2. Run `/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin
      /Library/PrivilegedHelperTools/fseventsd-watchdog --check` (clean environment, constant
      path); a non-zero result or no start line within 10 s is logged as a prefixed
-     warning only; exit 0 (same policy as the source installer).
+     warning only; exit 0. This differs on purpose from `scripts/install.sh`, which exits 1: the
+     watchdog is already running, and Installer has no warning state, so a failure would wrongly
+     say nothing was installed. The Conclusion pane tells the user how to run the check.
   3. `remove_old_location` (§1 rule).
-- **Distribution** (`productbuild --distribution`): title "fseventsd-watchdog",
+- **Distribution** (`productbuild --distribution`): title "fseventsd-watchdog <version>" (the
+  version also goes to `pkgbuild --version`, so the receipt records it),
   `allowed-os-versions` min 15.0, `hostArchitectures` arm64,x86_64, the `domains` element above,
   and three panes:
   - *Welcome:* what gets installed (three files), that it runs as root, the "Background Items
@@ -245,9 +248,11 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   `scripts/uninstall.sh`), assembled self-contained (§2), root-run prologue. It is installed as
   `/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall` and is also the uninstall
   package's script. Contract:
-  - Mode is chosen only by an explicit argument: with no arguments it is the Terminal helper; the
-    uninstall package's `postinstall` is a two-line wrapper that calls the same assembled body
-    with `--package "$3"`. Any other argument: exit 2 with "fseventsd-watchdog: unknown option
+  - Mode is chosen only by an explicit argument: with no arguments it is the Terminal helper.
+    The uninstall package's `postinstall` **is** the assembled helper body itself, whose last line
+    is `main --package "$3"`; the installed helper is the same body ending in `main "$@"`. Neither
+    calls the installed helper or any sibling file, so the uninstall package works on Macs that
+    never had the helper (older source installs). Any other argument: exit 2 with "fseventsd-watchdog: unknown option
     <arg>; run it with no options." It never guesses the mode from `$0` or the environment.
   - Refuses unless EUID is 0: "fseventsd-watchdog: run this with sudo, for example
     `sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall`."
@@ -302,13 +307,17 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   1. Checkout with `fetch-depth: 0` and `persist-credentials: false`. For both kinds: assert the tag's
      version part = `Cargo.toml` version, the commit is on `main`, and a run of `ci.yml` with event `push`, branch
      `main` and `head_sha` equal to the tagged commit concluded `success` (GitHub API; a missing or
-     still-running CI run fails the release, so tag only after CI on `main` is green). Context
+     still-running CI run fails the release, so tag only after CI on `main` is green), and the
+     tag is annotated (`git cat-file -t "$TAG"` is `tag`, after re-fetching the tag itself as in
+     `sign` step 6), so release notes are never empty. Context
      values reach scripts only through `env:`, never `${{ }}` inside `run:`.
   2. Toolchain from `rust-toolchain.toml` (a pinned version that lists both targets and the
-     components); `cargo test --locked`; build `aarch64-apple-darwin` and `x86_64-apple-darwin` with
-     `--release --locked` and `MACOSX_DEPLOYMENT_TARGET=15.0`; `lipo -create`; assert the set of
-     `lipo -archs` is {arm64, x86_64}. Upload the unsigned universal binary as an artifact.
-- **Job `sign`** (`needs: build`, `environment: release`, `permissions: contents: write`, no caches,
+     components); first build `aarch64-apple-darwin` and `x86_64-apple-darwin` with
+     `--release --locked` and `MACOSX_DEPLOYMENT_TARGET=15.0`, `lipo -create` into a directory
+     outside `target/`, and assert the set of `lipo -archs` is {arm64, x86_64}; only then
+     `cargo test --locked` (so nothing the tests run can touch the shipped binary). Upload the
+     unsigned universal binary as an artifact.
+- **Job `sign`** (`needs: build`, `environment: release`, `permissions: contents: read`, no caches,
   no third-party actions except pinned checkout (`persist-credentials: false`) and artifact
   download):
   1. Decode the .p12s and .p8 into `$RUNNER_TEMP` (mode 600); create a temporary keychain with a
@@ -326,11 +335,8 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   6. Trial tag: upload both signed packages as a workflow artifact
      `fseventsd-watchdog-<tag>-signed` with `retention-days: 7`, print "Trial run passed: signed
      and notarized; no release created; delete the tag (see docs/RELEASING.md)", and stop.
-     Release tag: `shasum -a 256` → `SHA256SUMS`; release notes from
-     `git tag -l --format='%(contents)'` into a file, after re-fetching the tag itself
-     (`git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"`, because checkout can leave a
-     lightweight copy without the annotation); create a **draft** release with the two
-     packages and `SHA256SUMS` under fixed names (`--notes-file`).
+     Release tag: `shasum -a 256` → `SHA256SUMS`; upload the two packages and `SHA256SUMS` as an
+     artifact for `publish`.
   7. `if: always()`: delete the keychain, the decoded key files, and restore the keychain search
      list.
 - Secrets: `DEVELOPER_ID_APP_P12_BASE64`, `DEVELOPER_ID_APP_P12_PASSWORD`,
@@ -341,13 +347,20 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   Keychain Access shows them, for example `Developer ID Application: Jane Doe (AB12CD34EF)` and
   `Developer ID Installer: Jane Doe (AB12CD34EF)`), `DEVELOPER_TEAM_ID` (the ten characters in the
   brackets).
-- Builder's option: the draft-release step may move to a third job `publish` (`needs: sign`,
-  `contents: write`, no secrets), leaving `sign` with `contents: read`.
+- **Job `publish`** (`needs: sign`, release tags only, `permissions: contents: write`, no
+  environment, no secrets): download the signed artifact; release notes from
+  `git tag -l --format='%(contents)'` into a file, after re-fetching the tag itself
+  (`git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"`, because checkout can leave a
+  lightweight copy without the annotation); create a **draft** release with the two packages and
+  `SHA256SUMS` under fixed names (`--notes-file`). So the job holding the keys never has write
+  access to the repository.
 - `docs/RELEASING.md`, step by step for the user:
   - create both Developer ID certificates and export the .p12s; create a **Developer-role** team
     API key; add secrets and variables;
   - create the `release` environment with the user as required reviewer and deployment limited to
-    tags `v*.*.*`; add a tag ruleset so only admins create, update (move) or delete `v*` tags; protect `main`
+    tags `v*.*.*`; before approving a run, check that the commit SHA it shows is the one you
+    tagged; turn on immutable releases for the repository so a published release's files cannot be
+    swapped; add a tag ruleset so only admins create, update (move) or delete `v*` tags; protect `main`
     (pull requests required, no force-push, no deletion); require approval before workflows run for
     pull requests from forks or first-time contributors;
   - a trial run before the first release (new teams can get "Team is not yet configured for
@@ -446,6 +459,7 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   licence line in the README and page; `rust-toolchain.toml` pinning the toolchain version and
   listing the components (`rustfmt`, `clippy`, `llvm-tools-preview`) and both targets
   (`aarch64-apple-darwin`, `x86_64-apple-darwin`).
+- `.gitignore` gains `dist/` (build-pkg's default output).
 - README: a top "Install" section for the download route (until the first release is published
   it says "first signed release coming soon" and points to the source route); "Build from source" for the source route;
   "Signed and notarized releases" for the package route while keeping the build-yourself trust note
@@ -495,11 +509,14 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   mode, absolute tools; constants match `PRODUCTION`; root-run files start with `#!/bin/bash -p`
   and set the fixed PATH; assembled root-run files contain no `source`/`.` lines and the
   `common.sh` bodies verbatim; every package-script message starts with `fseventsd-watchdog:`;
-  preinstall and uninstall exit 1 for `$3 = /Volumes/X` before any launchctl call (whole-script
-  runs only with `PATH` pointing at a directory of failing stub tools, so a real `launchctl`,
-  `rm` or `pkgutil` can never run; where that is not possible, a static check that the `$3` test
-  comes before the first such command); the uninstall helper refuses unknown arguments and picks
-  package mode only from `--package`; preinstall
+  preinstall and uninstall reject `$3` other than `/` before any launchctl call (a static check
+  that the `$3` test comes before the first `launchctl`, `rm` or `pkgutil` line; whole-script runs
+  are not used, because the fixed-PATH prologue would reach the real tools; any test that does run
+  a script first asserts euid != 0); the uninstall helper refuses unknown arguments and picks
+  package mode only from `--package`; the uninstall package's `postinstall` and the installed
+  helper are the same body differing only in the last `main` line, and neither references
+  `/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall` or `$0`'s folder as something to
+  run; preinstall
   refuses each kind of bad folder and odd destination before any launchctl call (function harness
   with fake `stat`/`launchctl`, never real commands); three-way launchd status and fail-closed
   waits; postinstall treats `--check` failure as a warning and bootstrap failure as an error with
@@ -517,7 +534,8 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   executable and self-contained; both Distributions have min OS 15.0, both architectures, the
   boot-volume-only `domains`, the panes (no licence pane on the installer), titles.
 - Workflows: tests parse `release.yml`, `ci.yml` and `pages.yml` with a YAML parser added as a
-  dev-dependency (for example `serde_yaml`; the shipped binary stays `libc`-only) and assert: every `uses:` pinned
+  dev-dependency (a maintained one such as `yaml-rust2`, not the archived `serde_yaml`; the shipped
+  binary stays `libc`-only) and assert: every `uses:` pinned
   to a 40-hex SHA; explicit `permissions`; release has only a tag-push trigger (no
   `workflow_dispatch`, no `pull_request`), the tag-kind check runs before any other step and gates
   `sign`, a trial run uploads artifacts with `retention-days: 7` and has no release step,
@@ -525,7 +543,9 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   `${{ github.`/`${{ steps.`/`${{ inputs.` inside `run:`, the draft flag, `--notes-file`, the
   verification commands, `if: always()` cleanup deleting keychain and key files,
   `persist-credentials: false` on every checkout, the build job's `actions: read`, the CI-passed
-  check's `event=push`/`branch=main`/`head_sha` filter, the SHA-256 print; `pages.yml` is
+  check's `event=push`/`branch=main`/`head_sha` filter, the annotated-tag check, the release build
+  before `cargo test`, `sign` with `contents: read` and the draft release only in `publish`, the
+  SHA-256 print; `pages.yml` is
   dispatch-only or gated on `PAGES_ENABLED`.
 - Page: a test checks the download URL and button text, the direct uninstall-package URL, the
   source link, the required sections by `id` (including `install-failed`, `updating`, `uninstall`,
@@ -556,7 +576,7 @@ requires the tagged commit to be on `main`.
 1. Binary path moved (DC7) everywhere; old location cleaned; uninstall helper installed by both
    routes; all existing tests updated; 100% gate.
 2. `pkg/` scripts, `scripts/build-pkg.sh` and their tests; unsigned packages build in CI.
-3. `release.yml` (release and trial tags; a successful trial run before the first release tag), `pages.yml`, CI matrix and shellcheck enforcement,
+3. `release.yml` (release and trial tags), `pages.yml`, CI matrix and shellcheck enforcement,
    `docs/RELEASING.md`.
 4. `site/index.html` with the content in §8 and its test.
 5. LICENSE, Cargo metadata, README rewrite.
@@ -564,7 +584,7 @@ requires the tagged commit to be on `main`.
    public.
 7. `cargo fmt --check`, clippy `-D warnings`, `cargo test`, coverage gate, shellcheck pass; CI green
    on all runners.
-8. Acceptance (user): a tagged draft release whose packages pass `spctl` as Notarized Developer ID;
+8. Acceptance (user): a successful trial-tag run (H1), then a tagged draft release whose packages pass `spctl` as Notarized Developer ID;
    the user installs it on their Mac (H3 checklist), `--check` prints OK, then publishes; the page
    is live and its Download button fetches that package.
 
@@ -639,3 +659,14 @@ The exact assembly mechanism for self-contained scripts (§2), Installer pane an
   tags, `main` protected, fork-PR workflow approval; H2 covers Actions logs and artifacts, issues
   and PRs, commit emails; README "first release coming"; H4 runs `pages.yml` once; two new Risks
   (the `common.sh` refactor, tagging before CI is green).
+- Revision 4 (design review gate occurrence 2, round 1, 2026-12-12): five approved; the Architect's
+  blocker (the uninstall package's "two-line wrapper" contradicted the self-contained rule; the
+  Designer and Security rated it minor/nit) escalated as disputed. The user chose to accept the
+  design with the fix and no further review round ("just accept it as-is with those fixes. No need
+  to review again after the fix"). Fixed: the uninstall package's `postinstall` is the assembled
+  helper body itself (§4). Minors folded in: hint leads with sudo; postinstall `--check` policy
+  stated as a deliberate difference; version in the Installer title and receipt; release binary
+  built before `cargo test`; annotated-tag check in `build`; `publish` job mandatory and `sign`
+  read-only; check the SHA before approving and immutable releases (RELEASING.md); static `$3`
+  checks instead of stub-PATH whole-script runs; maintained YAML parser; trial run moved from
+  DoD 3 to DoD 8; `dist/` in `.gitignore`. Remaining minors and nits are BEADS follow-ups.
