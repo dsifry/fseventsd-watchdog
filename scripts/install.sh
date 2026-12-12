@@ -26,6 +26,9 @@ unset CDPATH
 
 # These must match src/config.rs and the plist; tests/scripts.rs checks.
 readonly LABEL="local.fseventsd-watchdog"
+# The folder above BIN_DIR. A Mac on which nothing was ever installed
+# there may not have it yet.
+readonly USR_LOCAL="/usr/local"
 readonly BIN_DIR="/usr/local/libexec"
 readonly BIN_DST="/usr/local/libexec/fseventsd-watchdog"
 readonly BIN_TMP="/usr/local/libexec/.fseventsd-watchdog.new"
@@ -43,6 +46,9 @@ readonly START_WAIT_SECONDS=10
 # The exit status of "launchctl print" for a job launchd does not know.
 # (For a loaded job it is 0.)
 readonly LAUNCHCTL_NO_SUCH_JOB=113
+
+# How require_root_only_dir ends each of its refusals.
+readonly REFUSAL="refusing to install"
 
 # Prints a step heading.
 step() {
@@ -121,25 +127,27 @@ die_not_unloaded() {
 # Stops the script unless the directory can be changed by root only:
 # a real directory (not a symlink), owned by root, not writable by its
 # group or by everyone, and with no access-control entry that allows
-# anything. If someone else could write here, they could swap the
-# program that root runs.
+# anything. If someone else could write here, they could swap the file
+# that root is about to put in place or remove. Each refusal ends with
+# REFUSAL. (scripts/install.sh and scripts/uninstall.sh have the same
+# function, word for word; tests/scripts.rs checks.)
 require_root_only_dir() {
   local dir="${1}"
   local info owner mode kind listing
-  info="$(/usr/bin/stat -f '%u %Lp %HT' "${dir}")" || die "cannot inspect ${dir}; refusing to install"
+  info="$(/usr/bin/stat -f '%u %Lp %HT' "${dir}")" || die "cannot inspect ${dir}; ${REFUSAL}"
   read -r owner mode kind <<<"${info}"
-  [ "${kind}" = "Directory" ] || die "${dir} is not a plain directory (it is: ${kind}); refusing to install"
-  [ "${owner}" = "0" ] || die "${dir} is not owned by root (owner uid ${owner}); refusing to install"
+  [ "${kind}" = "Directory" ] || die "${dir} is not a plain directory (it is: ${kind}); ${REFUSAL}"
+  [ "${owner}" = "0" ] || die "${dir} is not owned by root (owner uid ${owner}); ${REFUSAL}"
   case "${mode}" in
     [0-7][0-7][0-7]) ;;
-    *) die "cannot read the permissions of ${dir} (got '${mode}'); refusing to install" ;;
+    *) die "cannot read the permissions of ${dir} (got '${mode}'); ${REFUSAL}" ;;
   esac
   case "${mode}" in
-    ?[2367]? | ??[2367]) die "${dir} is writable by its group or by everyone (mode ${mode}); refusing to install" ;;
+    ?[2367]? | ??[2367]) die "${dir} is writable by its group or by everyone (mode ${mode}); ${REFUSAL}" ;;
   esac
-  listing="$(/bin/ls -lde "${dir}")" || die "cannot list ${dir}; refusing to install"
+  listing="$(/bin/ls -lde "${dir}")" || die "cannot list ${dir}; ${REFUSAL}"
   case "${listing}" in
-    *" allow "*) die "${dir} has an access-control entry that allows other users in; refusing to install" ;;
+    *" allow "*) die "${dir} has an access-control entry that allows other users in; ${REFUSAL}" ;;
   esac
 }
 
@@ -252,10 +260,19 @@ require_plain_file "${BUILT}"
 "${BUILT}" --version
 /usr/bin/plutil -lint "${PLIST_SRC}"
 
+# /usr/local and the folder for the program inside it may not exist
+# yet. Each is checked here if it is there (a symlink counts as there,
+# and is refused); if it is missing, root creates it further down and
+# it is checked then. A missing folder cannot have been put there by
+# someone else in the meantime: the folder above it has just been shown
+# to be changeable by root only.
 step "Checking that only root can change the install directories"
-for dir in "/" "/usr" "/usr/local" "/Library" "${PLIST_DIR}"; do
+for dir in "/" "/usr" "/Library" "${PLIST_DIR}"; do
   require_root_only_dir "${dir}"
 done
+if [ -e "${USR_LOCAL}" ] || [ -L "${USR_LOCAL}" ]; then
+  require_root_only_dir "${USR_LOCAL}"
+fi
 if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
   require_root_only_dir "${BIN_DIR}"
 fi
@@ -267,6 +284,12 @@ printf 'ok\n'
 
 step "Asking for your password (sudo), to install as root"
 /usr/bin/sudo -v || die "sudo did not accept the password; nothing was changed"
+
+if [ ! -e "${USR_LOCAL}" ]; then
+  step "Creating ${USR_LOCAL} (root:wheel, mode 0755)"
+  /usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 "${USR_LOCAL}"
+fi
+require_root_only_dir "${USR_LOCAL}"
 
 if [ ! -e "${BIN_DIR}" ]; then
   step "Creating ${BIN_DIR} (root:wheel, mode 0755)"

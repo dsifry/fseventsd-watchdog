@@ -324,39 +324,10 @@ fn warning_wrong_pid_ignored() {
     );
 }
 
-#[test]
-fn warning_acted_once_per_attempt() {
-    let w = World::new();
-    // SIGTERM is refused, so the same fseventsd stays the target.
-    w.signals.fail_on(
-        Sig::Term,
-        OsError::Errno {
-            op: "kill",
-            errno: libc::EPERM,
-        },
-    );
-    let first = plus(WALL, -10);
-    w.warning(OLD as u32, first);
-    let mut wd = w.watchdog();
-    w.tick(&mut wd);
-    assert_eq!(w.terms().len(), 1);
-
-    // The overlapping poll sees the same record again, and later polls
-    // (also after the cooldown) see new ones: none is acted on.
-    w.warning(OLD as u32, first);
-    w.ticks(&mut wd, 20);
-    w.warning(OLD as u32, w.clock.wall());
-    w.ticks(&mut wd, 2);
-    assert_eq!(w.terms().len(), 1);
-    assert_eq!(
-        w.count(&format!(
-            "INFO skip reason=already_acted pid=1234 at={}",
-            format_rfc3339(first)
-        )),
-        1
-    );
-    assert_eq!(w.count_prefix("INFO skip reason=already_acted"), 2);
-}
+// "Act once per target" is tested where SIGTERM is delivered: see
+// sigterm_delivered_then_sigkill_fails_still_settles_the_warning. A
+// SIGTERM that could not be sent settles nothing: see
+// failed_sigterm_keeps_the_warning_pending_and_retries_after_cooldown.
 
 #[test]
 fn cooldown_defers_then_acts_when_over() {
@@ -1159,4 +1130,251 @@ fn stop_during_identity_check_abandons_the_restart() {
     assert!(events[0].starts_with("INFO start "), "{events:?}");
     assert_eq!(events[1], "INFO stop");
     assert_eq!(w.launchd.calls().len(), 1, "no tick after the stop");
+}
+
+// ---- Only a real high reading acts on the size trigger -------------------
+
+/// Makes the footprint read of `raw` (started at `start`) fail with EIO.
+fn footprint_fails_for(w: &World, raw: i64, start: UtcMicros) {
+    w.procs.set_snapshot(
+        pid(raw),
+        Snapshot {
+            footprint: Err(OsError::Errno {
+                op: "proc_pid_rusage",
+                errno: libc::EIO,
+            }),
+            ..snapshot(BIG, start, 0, PRODUCTION.fseventsd_path)
+        },
+    );
+}
+
+/// `OLD` is restarted for size at 60 s. `NEW` (started at the returned
+/// time) then reads high on every tick of the cooldown, 120 s to 900 s:
+/// its count is well over two, and every one of those ticks is deferred.
+/// The next tick, at 960 s, is the first one after the cooldown.
+fn two_highs_during_cooldown(w: &World, wd: &mut Wd<'_>) -> UtcMicros {
+    w.fseventsd(OLD, START, BIG);
+    w.ticks(wd, 2); // restart at 60 s
+    let new_start = w.clock.wall();
+    w.fseventsd(NEW, new_start, BIG);
+    w.relaunch_as(NEW, 999);
+    w.ticks(wd, 14); // 120..900 s
+    assert_eq!(w.terms(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(w.count_prefix("INFO deferred trigger=size pid=5678"), 13);
+    assert_eq!(w.clock.monotonic(), secs(960));
+    new_start
+}
+
+#[test]
+fn size_highs_during_cooldown_then_failed_read_after_it_do_not_restart() {
+    let w = World::new();
+    let mut wd = w.watchdog();
+    let new_start = two_highs_during_cooldown(&w, &mut wd);
+    // The cooldown is over, but this tick's read fails: nobody knows
+    // whether the footprint is still high.
+    footprint_fails_for(&w, NEW, new_start);
+    let restart_calls = w.restart_launchd.calls().len();
+    w.tick(&mut wd); // 960 s
+    assert_eq!(
+        w.terms(),
+        vec![(pid(OLD), Sig::Term)],
+        "no restart without a successful high reading on this tick"
+    );
+    w.ticks(&mut wd, 5); // and none on later failed reads either
+    assert_eq!(w.terms(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(w.count_prefix("INFO restart reason=size pid=5678"), 0);
+    assert_eq!(
+        w.restart_launchd.calls().len(),
+        restart_calls,
+        "the restart sequence must not even be entered"
+    );
+}
+
+#[test]
+fn size_count_kept_across_the_failed_read_so_the_next_high_read_restarts() {
+    let w = World::new();
+    let mut wd = w.watchdog();
+    let new_start = two_highs_during_cooldown(&w, &mut wd);
+    footprint_fails_for(&w, NEW, new_start);
+    w.tick(&mut wd); // 960 s: failed read, no restart
+    assert_eq!(w.terms().len(), 1);
+    // One valid high read is enough: the failed read did not reset the
+    // count (user decision "A").
+    w.fseventsd(NEW, new_start, BIG);
+    w.tick(&mut wd); // 1020 s
+    assert_eq!(
+        w.terms(),
+        vec![(pid(OLD), Sig::Term), (pid(NEW), Sig::Term)]
+    );
+    assert_eq!(w.signals.sent()[1].at, secs(1020));
+    assert_eq!(w.count(&restart_line("size", NEW, "2048")), 1);
+}
+
+#[test]
+fn failed_read_during_cooldown_is_not_logged_as_a_deferred_size_reading() {
+    let w = World::new();
+    w.fseventsd(OLD, START, BIG);
+    let mut wd = w.watchdog();
+    w.ticks(&mut wd, 2); // restart at 60 s
+    let new_start = w.clock.wall();
+    w.fseventsd(NEW, new_start, BIG);
+    w.relaunch_as(NEW, 999);
+    w.ticks(&mut wd, 2); // 120, 180 s: two highs, the second deferred
+    assert_eq!(w.count_prefix("INFO deferred trigger=size"), 1);
+    footprint_fails_for(&w, NEW, new_start);
+    w.tick(&mut wd); // 240 s: not a reading
+    assert_eq!(w.count_prefix("INFO deferred trigger=size"), 1);
+    assert_eq!(w.count_prefix("INFO deferred"), 1);
+}
+
+#[test]
+fn pending_warning_restarts_while_the_footprint_is_unknown() {
+    let w = World::new();
+    footprint_fails_for(&w, OLD, START);
+    w.warning(OLD as u32, plus(WALL, -10));
+    let mut wd = w.watchdog();
+    w.tick(&mut wd);
+    assert_eq!(w.terms(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(w.count(&restart_line("warning", OLD, "?")), 1);
+}
+
+#[test]
+fn deferred_warning_acts_after_cooldown_while_the_footprint_is_unknown() {
+    let w = World::new();
+    let mut wd = w.watchdog();
+    let new_start = two_highs_during_cooldown(&w, &mut wd);
+    footprint_fails_for(&w, NEW, new_start);
+    w.warning(NEW as u32, plus(w.clock.wall(), -10));
+    w.tick(&mut wd); // 960 s: no poll on this tick, and no reading
+    assert_eq!(w.terms().len(), 1);
+    w.tick(&mut wd); // 1020 s: the poll finds the warning; it needs no footprint
+    assert_eq!(
+        w.terms(),
+        vec![(pid(OLD), Sig::Term), (pid(NEW), Sig::Term)]
+    );
+    assert_eq!(w.signals.sent()[1].at, secs(1020));
+    assert_eq!(w.count(&restart_line("warning", NEW, "?")), 1);
+}
+
+// ---- Only a delivered SIGTERM settles the warning ------------------------
+
+/// From now on every SIGTERM is refused, and (as nothing was delivered)
+/// launchd keeps reporting `OLD` as its instance.
+fn sigterm_refused(w: &World) {
+    w.restart_launchd
+        .replace(w.cfg.fseventsd_label, Ok(job_with_pid(Some(pid(OLD)))));
+    w.signals.fail_on(
+        Sig::Term,
+        OsError::Errno {
+            op: "kill",
+            errno: libc::EPERM,
+        },
+    );
+}
+
+#[test]
+fn failed_sigterm_keeps_the_warning_pending_and_retries_after_cooldown() {
+    let w = World::new();
+    sigterm_refused(&w);
+    w.warning(OLD as u32, plus(WALL, -10));
+    let mut wd = w.watchdog();
+    w.tick(&mut wd); // 0 s: the attempt; SIGTERM is not delivered
+    assert_eq!(w.terms(), vec![(pid(OLD), Sig::Term)]);
+
+    // The attempt still starts the cooldown: nothing for 15 minutes,
+    // and the warning shows as deferred on every tick of it.
+    w.ticks(&mut wd, 14); // 60..840 s
+    assert_eq!(w.terms().len(), 1, "cooldown holds after a failed send");
+    assert_eq!(
+        w.count_prefix("INFO deferred trigger=warning pid=1234"),
+        14,
+        "the warning is still pending"
+    );
+
+    // No new warning is logged, yet the pending one is acted on again.
+    w.tick(&mut wd); // 900 s
+    assert_eq!(
+        w.terms(),
+        vec![(pid(OLD), Sig::Term), (pid(OLD), Sig::Term)]
+    );
+    assert_eq!(w.signals.sent()[1].at, secs(900));
+    assert_eq!(w.count(&restart_line("warning", OLD, "100")), 2);
+    assert_eq!(w.count_prefix("INFO skip reason=already_acted"), 0);
+}
+
+#[test]
+fn failed_sigterm_does_not_mark_the_target_as_acted_on() {
+    let w = World::new();
+    sigterm_refused(&w);
+    let first = plus(WALL, -10);
+    w.warning(OLD as u32, first);
+    let mut wd = w.watchdog();
+    w.tick(&mut wd); // 0 s: failed attempt
+    // The overlapping poll sees the same record again: it is not
+    // "already acted on", because nothing was delivered.
+    w.warning(OLD as u32, first);
+    w.ticks(&mut wd, 3);
+    assert_eq!(w.count_prefix("INFO skip reason=already_acted"), 0);
+}
+
+#[test]
+fn failed_sigterms_count_toward_the_rate_warning() {
+    let w = World::new();
+    sigterm_refused(&w);
+    w.warning(OLD as u32, plus(WALL, -10));
+    let mut wd = w.watchdog();
+    w.ticks(&mut wd, 61); // 0..3600 s: attempts at 0, 900, 1800, 2700, 3600
+    let sent: Vec<Duration> = w.signals.sent().iter().map(|s| s.at).collect();
+    assert_eq!(
+        sent,
+        vec![secs(0), secs(900), secs(1800), secs(2700), secs(3600)]
+    );
+    assert_eq!(
+        w.count(&format!(
+            "WARN rate restarts=5 window_s=7200 hint=\"{RATE_HINT}\""
+        )),
+        1
+    );
+}
+
+#[test]
+fn sigterm_delivered_then_sigkill_fails_still_settles_the_warning() {
+    let w = World::new();
+    // fseventsd ignores SIGTERM and stays launchd's instance, so both
+    // identity checks pass; then SIGKILL is refused.
+    w.restart_launchd
+        .replace(w.cfg.fseventsd_label, Ok(job_with_pid(Some(pid(OLD)))));
+    w.procs.set_alive(pid(OLD), true);
+    w.signals.fail_on(
+        Sig::Kill,
+        OsError::Errno {
+            op: "kill",
+            errno: libc::EPERM,
+        },
+    );
+    let first = plus(WALL, -10);
+    w.warning(OLD as u32, first);
+    let mut wd = w.watchdog();
+    w.tick(&mut wd);
+    assert_eq!(
+        w.terms(),
+        vec![(pid(OLD), Sig::Term), (pid(OLD), Sig::Kill)]
+    );
+
+    // SIGTERM was delivered, so the warning is settled: the same record
+    // seen again, and new ones after the cooldown, are not acted on.
+    w.warning(OLD as u32, first);
+    w.ticks(&mut wd, 20);
+    w.warning(OLD as u32, w.clock.wall());
+    w.ticks(&mut wd, 2);
+    assert_eq!(w.terms().len(), 2, "no second attempt");
+    assert_eq!(w.count_prefix("INFO deferred"), 0, "nothing left pending");
+    assert_eq!(
+        w.count(&format!(
+            "INFO skip reason=already_acted pid=1234 at={}",
+            format_rfc3339(first)
+        )),
+        1
+    );
+    assert_eq!(w.count_prefix("INFO skip reason=already_acted"), 2);
 }

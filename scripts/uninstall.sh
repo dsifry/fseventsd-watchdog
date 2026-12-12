@@ -6,10 +6,15 @@
 #
 #     ./scripts/uninstall.sh
 #
-# It stops the launchd job and removes the program, the launchd plist,
-# the lock file and the lock file's folder. It keeps the log file and
-# tells you where it is. Safe to run again: anything already gone is
-# skipped.
+# It stops the launchd job and removes the program and the launchd
+# plist. It keeps the log file and tells you where it is. It also leaves
+# the watchdog's lock folder in /var/run alone (see the end of this
+# script for why). Safe to run again: anything already gone is skipped.
+#
+# Before it stops or removes anything, it checks that only root can
+# change the folders the files are in, as the installer does. Root
+# deletes by path; in a folder that someone else can change, that path
+# could have been pointed at another file.
 
 set -euo pipefail
 unset CDPATH
@@ -21,10 +26,8 @@ readonly BIN_DST="/usr/local/libexec/fseventsd-watchdog"
 readonly BIN_TMP="/usr/local/libexec/.fseventsd-watchdog.new"
 readonly PLIST_DST="/Library/LaunchDaemons/local.fseventsd-watchdog.plist"
 readonly PLIST_TMP="/Library/LaunchDaemons/.local.fseventsd-watchdog.new"
+# The watchdog's lock folder. Only named here to say that it is kept.
 readonly LOCK_DIR="/var/run/fseventsd-watchdog"
-readonly LOCK_FILE="/var/run/fseventsd-watchdog/lock"
-# Where the lock file was before it moved into LOCK_DIR.
-readonly OLD_LOCK_FILE="/var/run/fseventsd-watchdog.lock"
 readonly LOG_FILE="/var/log/fseventsd-watchdog.log"
 
 # How long to wait for the job to go away. launchd gives it 60 s
@@ -34,6 +37,10 @@ readonly UNLOAD_WAIT_SECONDS=70
 # The exit status of "launchctl print" for a job launchd does not know.
 # (For a loaded job it is 0.)
 readonly LAUNCHCTL_NO_SUCH_JOB=113
+
+# How require_root_only_dir ends each of its refusals. It is true
+# because every folder is checked before anything is stopped or removed.
+readonly REFUSAL="nothing was stopped or removed"
 
 # Prints a step heading.
 step() {
@@ -114,6 +121,72 @@ path_exists() {
   [ -e "${1}" ] || [ -L "${1}" ]
 }
 
+# Stops the script unless the directory can be changed by root only:
+# a real directory (not a symlink), owned by root, not writable by its
+# group or by everyone, and with no access-control entry that allows
+# anything. If someone else could write here, they could swap the file
+# that root is about to put in place or remove. Each refusal ends with
+# REFUSAL. (scripts/install.sh and scripts/uninstall.sh have the same
+# function, word for word; tests/scripts.rs checks.)
+require_root_only_dir() {
+  local dir="${1}"
+  local info owner mode kind listing
+  info="$(/usr/bin/stat -f '%u %Lp %HT' "${dir}")" || die "cannot inspect ${dir}; ${REFUSAL}"
+  read -r owner mode kind <<<"${info}"
+  [ "${kind}" = "Directory" ] || die "${dir} is not a plain directory (it is: ${kind}); ${REFUSAL}"
+  [ "${owner}" = "0" ] || die "${dir} is not owned by root (owner uid ${owner}); ${REFUSAL}"
+  case "${mode}" in
+    [0-7][0-7][0-7]) ;;
+    *) die "cannot read the permissions of ${dir} (got '${mode}'); ${REFUSAL}" ;;
+  esac
+  case "${mode}" in
+    ?[2367]? | ??[2367]) die "${dir} is writable by its group or by everyone (mode ${mode}); ${REFUSAL}" ;;
+  esac
+  listing="$(/bin/ls -lde "${dir}")" || die "cannot list ${dir}; ${REFUSAL}"
+  case "${listing}" in
+    *" allow "*) die "${dir} has an access-control entry that allows other users in; ${REFUSAL}" ;;
+  esac
+}
+
+# Stops the script unless every folder above the file (an absolute
+# path), from / down to the folder the file is in, can be changed by
+# root only.
+require_root_only_parents() {
+  local rest="${1#/}"
+  local dir=""
+  require_root_only_dir "/"
+  while [ "${rest}" != "${rest#*/}" ]; do
+    dir="${dir}/${rest%%/*}"
+    rest="${rest#*/}"
+    require_root_only_dir "${dir}"
+  done
+}
+
+# The files that plan_removal found and whose folders it checked: each
+# path followed by a colon, after a leading colon.
+planned_files=":"
+
+# Looks at each file given. One that is not there is skipped. For one
+# that is there, every folder above it must pass the root-only check,
+# or the script stops; then the file is added to planned_files.
+plan_removal() {
+  local path
+  for path in "$@"; do
+    if path_exists "${path}"; then
+      require_root_only_parents "${path}"
+      planned_files="${planned_files}${path}:"
+    fi
+  done
+}
+
+# True if plan_removal listed the file.
+planned() {
+  case "${planned_files}" in
+    *":${1}:"*) return 0 ;;
+  esac
+  return 1
+}
+
 if [ "${EUID}" -eq 0 ]; then
   die "run as yourself from Terminal; it asks for sudo when needed"
 fi
@@ -121,12 +194,14 @@ if ! [ -t 0 ]; then
   die "this must be run from a Terminal window: sudo needs a terminal to ask for your password (an AI agent's shell does not have one)"
 fi
 
-# True if something exists at the path, as seen by root. Only root can
-# look inside the lock folder. (Defined here, after the checks above, so
-# that no sudo line comes before them.)
-root_path_exists() {
-  /usr/bin/sudo /bin/test -e "${1}" || /usr/bin/sudo /bin/test -L "${1}"
-}
+# Which of the files are there: the program, the launchd plist, and the
+# temporary names a failed install could have left behind. Not the log.
+# The folders above each one found are checked now, before anything is
+# stopped or removed, so a refusal leaves everything as it was. This
+# needs no password.
+step "Checking that only root can change the folders the installed files are in"
+plan_removal "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}"
+printf 'ok\n'
 
 removed=0
 
@@ -143,11 +218,11 @@ if job_loaded_or_die "Nothing was changed."; then
   removed=1
 fi
 
-# The program, the launchd plist, a lock file left by an older version,
-# and the temporary names a failed install could have left behind. Not
-# the log.
-for path in "${BIN_DST}" "${PLIST_DST}" "${OLD_LOCK_FILE}" "${BIN_TMP}" "${PLIST_TMP}"; do
-  if path_exists "${path}"; then
+# Only the files found above are removed. A file that has appeared since
+# then is left alone (the folders above it were not checked); running
+# this again takes care of it.
+for path in "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}"; do
+  if planned "${path}"; then
     step "Removing ${path}"
     /usr/bin/sudo /bin/rm -f "${path}"
     if path_exists "${path}"; then
@@ -156,34 +231,6 @@ for path in "${BIN_DST}" "${PLIST_DST}" "${OLD_LOCK_FILE}" "${BIN_TMP}" "${PLIST
     removed=1
   fi
 done
-
-# The lock file and its folder. The watchdog creates the folder as a
-# real directory that only root can get into, with only the lock file
-# in it. Anything else under that name is left for you to look at: root
-# never follows a symlink here, and the folder is removed with rmdir,
-# which only removes an empty directory.
-if path_exists "${LOCK_DIR}"; then
-  if [ -L "${LOCK_DIR}" ]; then
-    die "${LOCK_DIR} is a symlink, which the watchdog never creates. Look at it (ls -l ${LOCK_DIR}), remove it yourself, and run this again"
-  fi
-  if [ ! -d "${LOCK_DIR}" ]; then
-    die "${LOCK_DIR} is not a folder, which the watchdog never creates. Look at it (ls -l ${LOCK_DIR}), remove it yourself, and run this again"
-  fi
-  step "Looking for ${LOCK_FILE} (sudo: only root can see into ${LOCK_DIR})"
-  if root_path_exists "${LOCK_FILE}"; then
-    step "Removing ${LOCK_FILE}"
-    /usr/bin/sudo /bin/rm -f "${LOCK_FILE}"
-    if root_path_exists "${LOCK_FILE}"; then
-      die "${LOCK_FILE} is still there"
-    fi
-  fi
-  step "Removing ${LOCK_DIR}"
-  /usr/bin/sudo /bin/rmdir "${LOCK_DIR}" || die "could not remove ${LOCK_DIR}. It may hold something other than the lock file; look inside (sudo ls -la ${LOCK_DIR}), then run this again"
-  if path_exists "${LOCK_DIR}"; then
-    die "${LOCK_DIR} is still there"
-  fi
-  removed=1
-fi
 
 step "Summary"
 if [ "${removed}" -eq 1 ]; then
@@ -196,5 +243,21 @@ if path_exists "${LOG_FILE}"; then
   printf 'Delete it yourself if you no longer want it.\n'
 else
   printf 'There is no log file at %s.\n' "${LOG_FILE}"
+fi
+# The lock folder (and the empty lock file in it) is left where it is,
+# on purpose. A watchdog that you started by hand is not a launchd job,
+# so the steps above do not stop it, and it keeps the lock file open.
+# If the file were deleted, the next install would make a new one, both
+# copies would hold "the" lock, and two watchdogs would run. Left in
+# place, the lock keeps working. It costs nothing: macOS empties
+# /var/run every time the Mac starts, and an empty lock file does not
+# stop a new install from taking the lock. (An older version kept its
+# lock file directly in /var/run; that one is left alone for the same
+# reasons, and because other system users can change /var/run, so root
+# must not delete by path in it.)
+if path_exists "${LOCK_DIR}"; then
+  printf 'Kept the lock folder: %s\n' "${LOCK_DIR}"
+  printf 'It holds one empty file. macOS clears it the next time the Mac starts,\n'
+  printf 'and it does not get in the way of installing again.\n'
 fi
 exit 0

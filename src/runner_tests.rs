@@ -1,9 +1,11 @@
 use super::*;
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicUsize;
+use std::thread::Scope;
 use std::time::Instant;
 
 /// A fresh, empty directory unique to this test process and call.
@@ -274,4 +276,91 @@ fn child_that_closes_its_pipes_still_meets_deadline() {
     .unwrap_err();
     assert_eq!(err, OsError::Timeout { cmd });
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+// ---- A reader thread that cannot be started ------------------------------
+
+/// Starts reader threads as the real [`OsThreads`] does, except that
+/// call number `fail_at` (0: the stdout reader, 1: the stderr reader)
+/// fails with `EAGAIN`, as the OS does when it has no thread to give.
+/// Before failing it waits for the child to have written `ready`, so
+/// the child is known to be running with both pipes open.
+struct FailingThreads {
+    fail_at: usize,
+    calls: AtomicUsize,
+    ready: PathBuf,
+}
+
+impl Threads for FailingThreads {
+    fn spawn_reader<'scope, 'env>(
+        &self,
+        scope: &'scope Scope<'scope, 'env>,
+        job: ReaderJob<'env>,
+    ) -> io::Result<Reader<'scope>> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) != self.fail_at {
+            return OsThreads.spawn_reader(scope, job);
+        }
+        let until = Instant::now() + LONG;
+        while fs::read_to_string(&self.ready).map_or(true, |text| !text.ends_with('\n')) {
+            assert!(Instant::now() < until, "the child never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(io::Error::from_raw_os_error(libc::EAGAIN))
+    }
+}
+
+/// Runs a child that reports its pid and then holds both output pipes
+/// open for 20 s, with reader thread number `fail_at` failing to start.
+fn reader_thread_fails_to_start(fail_at: usize) {
+    let dir = unique_dir();
+    let pid_file = dir.join("pid");
+    let cmd = script_in(
+        &dir,
+        &format!("echo $$ > '{}'\nexec /bin/sleep 20", pid_file.display()),
+    );
+    let threads = FailingThreads {
+        fail_at,
+        calls: AtomicUsize::new(0),
+        ready: pid_file.clone(),
+    };
+
+    let started = Instant::now();
+    let result = run_with(cmd, &[], LONG, CAP, None, &threads);
+    let took = started.elapsed();
+
+    assert_eq!(
+        result,
+        Err(OsError::Errno {
+            op: "start an output reader thread",
+            errno: libc::EAGAIN
+        })
+    );
+    // Neither the child's 20 s nor the 10 s deadline was waited out:
+    // the child was killed before anything was joined.
+    assert!(took < Duration::from_secs(5), "took {took:?}");
+    let child = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+    assert_eq!(ps_stat(&child), "", "the child must be killed and reaped");
+    // Nothing more is started after the failure.
+    assert_eq!(threads.calls.load(Ordering::SeqCst), fail_at + 1);
+}
+
+#[test]
+fn stdout_reader_that_cannot_start_kills_and_reaps_the_child() {
+    reader_thread_fails_to_start(0);
+}
+
+#[test]
+fn stderr_reader_that_cannot_start_kills_the_child_before_joining_the_first_reader() {
+    reader_thread_fails_to_start(1);
+}
+
+#[test]
+fn reader_start_error_without_an_errno_reports_zero() {
+    assert_eq!(
+        reader_start_error(&io::Error::other("no errno")),
+        OsError::Errno {
+            op: "start an output reader thread",
+            errno: 0
+        }
+    );
 }

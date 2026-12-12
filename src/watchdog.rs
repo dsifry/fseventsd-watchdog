@@ -8,12 +8,14 @@
 //!    counts as a target change; a transient read failure skips the
 //!    tick and keeps the per-target state (size count, pending warning).
 //! 2. Size: two readings in a row over 1 GiB for the same target make
-//!    it a candidate.
+//!    it a candidate, on a tick whose own reading was over 1 GiB. A
+//!    failed read is not a reading: it keeps the count, and it never
+//!    starts a restart.
 //! 3. Warning: on every second tick, search the log for the overflow
 //!    warning; at startup (and, if that fails, at most every 10 minutes
 //!    until it succeeds) search back to the target's start. A warning
-//!    from the target stays pending until a SIGTERM is sent or the
-//!    target changes.
+//!    from the target stays pending until a SIGTERM is delivered to
+//!    it or the target changes. It needs no footprint reading.
 //! 4. Act on a candidate if it passes, in order: minimum age, cooldown,
 //!    and (inside [`restart`]) identity.
 //! 5. Write the hourly status line.
@@ -148,16 +150,17 @@ where
     over_readings: u32,
     /// A warning for this target, waiting to be acted on.
     pending_warning: Option<Target>,
-    /// The last target sent SIGTERM because of a warning: its warnings
-    /// are ignored from then on (act once per attempt).
+    /// The last target that got a SIGTERM (delivered, not merely
+    /// tried) because of a warning: its warnings are ignored from then
+    /// on (act once per target).
     acted_on: Option<Target>,
     /// The startup search, until it succeeds or is dropped.
     startup: Option<StartupSearch>,
     /// Wall time at which the last successful search began.
     last_success: Option<UtcMicros>,
-    /// Monotonic time of the last restart that sent SIGTERM.
+    /// Monotonic time of the last restart that tried to send SIGTERM.
     last_term: Option<Duration>,
-    /// Monotonic times of recent restarts that sent SIGTERM.
+    /// Monotonic times of recent restarts that tried to send SIGTERM.
     term_times: VecDeque<Duration>,
     /// The last error text logged per source, while it persists.
     last_errors: HashMap<&'static str, String>,
@@ -457,10 +460,17 @@ where
     }
 
     /// Restarts `target` if a trigger fired and the gates allow it.
+    ///
+    /// `footprint` is this tick's reading, `None` if the read failed.
+    /// The size trigger fires only on a tick whose own reading is over
+    /// the threshold: a count built up earlier (say during a cooldown)
+    /// says nothing about the footprint now. A pending warning needs no
+    /// reading.
     fn act(&mut self, target: Target, footprint: Option<u64>) {
+        let high_now = footprint.is_some_and(|bytes| bytes > THRESHOLD_BYTES);
         let trigger = if self.pending_warning == Some(target) {
             TRIGGER_WARNING
-        } else if self.over_readings >= THRESHOLD_READINGS {
+        } else if high_now && self.over_readings >= THRESHOLD_READINGS {
             TRIGGER_SIZE
         } else {
             return;
@@ -508,19 +518,23 @@ where
         };
         let outcome = restart(&ctx, &target, trigger, footprint, &mut self.out);
         if outcome.sent_term() {
-            self.record_term(target);
+            self.record_term(target, outcome.term_delivered());
         }
     }
 
-    /// Bookkeeping after a restart that sent SIGTERM: start the cooldown,
-    /// settle the pending warning, and check the restart rate.
+    /// Bookkeeping after a restart that tried to send SIGTERM: start
+    /// the cooldown and check the restart rate, whether or not the
+    /// signal went out. Only if it was `delivered` is the pending
+    /// warning settled; after a failed send the warning stays pending
+    /// (and the target is not marked as acted on), so it is tried again
+    /// when the cooldown ends.
     ///
     /// The time recorded is when `restart` returned, a little after the
     /// SIGTERM, so the cooldown is never shorter than 15 minutes.
-    fn record_term(&mut self, target: Target) {
+    fn record_term(&mut self, target: Target, delivered: bool) {
         let now = self.deps.clock.monotonic();
         self.last_term = Some(now);
-        if self.pending_warning.take().is_some() {
+        if delivered && self.pending_warning.take().is_some() {
             self.acted_on = Some(target);
         }
         self.term_times.push_back(now);

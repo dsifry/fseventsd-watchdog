@@ -84,7 +84,7 @@ impl Write for Shared {
 fn run_once(cfg: &Config, list: &[&str], stopped: bool) -> (i32, String, String) {
     let stop = AtomicBool::new(stopped);
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = run(cfg, &args(list), &stop, &mut out, &mut err);
+    let code = run(cfg, &args(list), &stop, &|| {}, &mut out, &mut err);
     (
         code,
         String::from_utf8(out).unwrap(),
@@ -221,7 +221,7 @@ fn daemon_holds_lock_while_running() {
     let code = std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
             let mut out = out.clone();
-            run(&cfg, &args(&[]), &stop, &mut out, &mut Vec::new())
+            run(&cfg, &args(&[]), &stop, &|| {}, &mut out, &mut Vec::new())
         });
 
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -325,4 +325,72 @@ fn nothing_ever_sets_never_stop() {
         ]
     );
     assert!(!NEVER_STOP.load(Ordering::SeqCst));
+}
+
+// ---- The daemon-only setup (main installs the SIGTERM handler in it) -----
+
+/// Runs `cli::run` once with the stop flag already set, and returns the
+/// exit code and how many times the daemon-only setup ran.
+fn setup_runs(cfg: &Config, list: &[&str]) -> (i32, usize) {
+    let stop = AtomicBool::new(true);
+    let runs = std::cell::Cell::new(0);
+    let setup = || runs.set(runs.get() + 1);
+    let code = run(
+        cfg,
+        &args(list),
+        &stop,
+        &setup,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    (code, runs.get())
+}
+
+#[test]
+fn one_shot_modes_never_run_the_daemon_setup() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("setup-one-shot"));
+    // With no handler installed, SIGTERM ends these the normal way.
+    for (list, expected_code) in [
+        (&["--version"][..], 0),
+        (&["--help"], 0),
+        (&["--check"], 1),
+        (&["--check", "--verbose"], 1),
+        (&["--verbose", "--check"], 1),
+        (&["--bogus"], 2),
+        (&["--check", "extra"], 2),
+    ] {
+        let (code, runs) = setup_runs(&cfg, list);
+        assert_eq!(code, expected_code, "{list:?}");
+        assert_eq!(runs, 0, "{list:?} must not take over SIGTERM");
+    }
+}
+
+#[test]
+fn daemon_mode_runs_the_setup_once() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("setup-daemon"));
+    assert_eq!(setup_runs(&cfg, &[]), (0, 1));
+}
+
+#[test]
+fn daemon_setup_runs_before_the_lock_is_taken() {
+    assert_not_root();
+    let cfg = test_config(&temp_dir("setup-first"));
+    let stop = AtomicBool::new(true);
+    // The daemon creates the lock directory; it must not exist yet
+    // when the setup runs.
+    let seen = std::cell::Cell::new(None);
+    let setup = || seen.set(Some(std::path::Path::new(cfg.lock_dir).exists()));
+    let code = run(
+        &cfg,
+        &args(&[]),
+        &stop,
+        &setup,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(seen.get(), Some(false), "setup first, then the lock");
+    assert!(std::path::Path::new(cfg.lock_dir).exists());
 }

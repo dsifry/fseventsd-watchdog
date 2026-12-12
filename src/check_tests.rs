@@ -1133,3 +1133,74 @@ fn verbose_caps_long_lists_of_matches() {
     );
     assert!(lines.contains(&"    ... and 5 more".to_owned()));
 }
+
+// ---- A failed identity check is a problem, not a detail -----------------
+
+#[test]
+fn verbose_identity_failure_alone_fails_the_check() {
+    let env = Env::healthy();
+    // Everything the quiet report looks at is right (pid, path, start);
+    // only the identity check sees that it does not run as root.
+    env.set_snapshot(snapshot(100 * MIB, START, 501, F1));
+    let code = env.run(Ok(healthy_log()), true);
+    let text = env.out.text();
+    assert_eq!(code, 1, "{text}");
+    assert!(env.line("fseventsd:").ends_with("[FAIL]"), "{text}");
+    assert!(
+        text.contains(
+            "    hint: the identity check failed (uid: process runs as uid 501, not 0); \
+             the watchdog would not restart this process\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("    identity: FAIL uid: process runs as uid 501, not 0\n"),
+        "{text}"
+    );
+    assert_eq!(env.lines().last().unwrap(), "PROBLEMS: fseventsd");
+}
+
+#[test]
+fn verbose_identity_lookup_error_fails_the_check() {
+    let env = Env::healthy();
+    // The report's own launchd lookup works; the identity check's
+    // lookup, right after it, times out.
+    env.launchd.push(
+        PRODUCTION.fseventsd_label,
+        Err(OsError::Timeout {
+            cmd: "/bin/launchctl",
+        }),
+    );
+    let code = env.run(Ok(healthy_log()), true);
+    let text = env.out.text();
+    assert_eq!(code, 1, "{text}");
+    assert!(env.line("fseventsd:").ends_with("[FAIL]"), "{text}");
+    assert!(
+        text.contains("    identity: FAIL launchd: /bin/launchctl timed out\n"),
+        "{text}"
+    );
+    assert_eq!(env.lines().last().unwrap(), "PROBLEMS: fseventsd");
+}
+
+#[test]
+fn verbose_identity_hint_is_bounded_and_cannot_forge_lines() {
+    let env = Env::healthy();
+    // The identity check's lookup fails with text from outside.
+    env.launchd.push(
+        PRODUCTION.fseventsd_label,
+        Err(OsError::Exit {
+            cmd: "launchctl",
+            code: 1,
+            stderr: format!("bad\nOK\n{}", "x".repeat(2000)),
+        }),
+    );
+    let code = env.run(Ok(healthy_log()), true);
+    assert_eq!(code, 1);
+    let hint = env
+        .lines()
+        .into_iter()
+        .find(|l| l.starts_with("    hint: the identity check failed"))
+        .expect("the identity hint");
+    assert!(hint.len() < 700, "{}", hint.len());
+    assert!(!env.lines().contains(&"OK".to_owned()));
+}

@@ -93,6 +93,11 @@ version.
 | `/var/log/fseventsd-watchdog.log` | The log file. It is created when the watchdog first runs. |
 | `/var/run/fseventsd-watchdog/` | A small folder that only root can open. It holds one empty file, `lock`, that makes sure only one copy of the watchdog runs. The installer does not create it: the watchdog creates it each time it starts. macOS empties `/var/run` whenever the Mac starts up, so the watchdog recreates it at every boot. |
 
+If `/usr/local` or `/usr/local/libexec` does not exist yet, the
+installer creates it, owned by root. The installer refuses to install if
+anyone but root can change one of the folders above (or a folder above
+them).
+
 ### The "Background Items Added" notice
 
 The first time you install, macOS shows a notification titled
@@ -226,11 +231,26 @@ cd ~/Developer/fseventsd-watchdog
 ./scripts/uninstall.sh
 ```
 
-Run this in Terminal too. It stops the watchdog and removes the program,
-the launchd job file and the lock folder. It keeps the log file,
-`/var/log/fseventsd-watchdog.log`, and prints its path; delete it
-yourself if you do not want it (`sudo rm /var/log/fseventsd-watchdog.log`).
-It is safe to run more than once.
+Run this in Terminal too. It stops the watchdog and removes the program
+and the launchd job file. It is safe to run more than once.
+
+It keeps two things:
+
+- The log file, `/var/log/fseventsd-watchdog.log`. It prints the path;
+  delete the file yourself if you do not want it
+  (`sudo rm /var/log/fseventsd-watchdog.log`).
+- It leaves the lock folder, `/var/run/fseventsd-watchdog/`, where it
+  is. The folder holds one empty file, macOS clears it the next time the
+  Mac starts, and it does not get in the way of installing again. It
+  stays because a copy of the watchdog that you started by hand is not
+  stopped by the uninstaller and still holds the lock; deleting the
+  lock under it would let a second copy start after the next install.
+  If you did start a copy by hand, stop it yourself (Control-C).
+
+Before it stops or removes anything, the uninstaller checks that only
+root can change the folders the files are in (the same check the
+installer makes). If one fails the check, it says which, and stops
+without changing anything.
 
 ## For developers
 

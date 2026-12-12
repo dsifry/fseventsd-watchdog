@@ -428,19 +428,12 @@ fn paths_match_production() {
     }
     assert_eq!(constant(&install, "BIN_DIR"), BINARY_DIR);
     assert_eq!(constant(&install, "PLIST_DIR"), PLIST_DIR);
-    // The lock: a folder and the one file in it, as the daemon makes them.
+    // The lock folder, as the daemon makes it. The uninstaller only
+    // names it (to say that it is kept); see
+    // uninstall_never_touches_the_lock.
     assert_eq!(constant(&uninstall, "LOCK_DIR"), PRODUCTION.lock_dir);
-    assert_eq!(
-        constant(&uninstall, "LOCK_FILE"),
-        format!("{}/{}", PRODUCTION.lock_dir, PRODUCTION.lock_name)
-    );
     assert_eq!(PRODUCTION.lock_dir, "/var/run/fseventsd-watchdog");
     assert_eq!(PRODUCTION.lock_name, "lock");
-    // Where the lock file was before it moved into the folder.
-    assert_eq!(
-        constant(&uninstall, "OLD_LOCK_FILE"),
-        "/var/run/fseventsd-watchdog.lock"
-    );
 
     // The hint the daemon prints names the installer by this path.
     assert!(repo_path(INSTALL).is_file());
@@ -774,11 +767,13 @@ fn install_refuses_directories_others_can_write() {
     assert!(install.lines().nth(shape).unwrap().contains("*) die"));
 
     // Both install directories and every parent are checked before the
-    // first sudo, in one loop.
+    // first sudo: the ones that always exist in one loop, and
+    // /usr/local (which a fresh Mac may not have) right after it, when
+    // it is there.
     let first_sudo = first_root_sudo(&install);
     let parents = only_line(
         &install,
-        "for dir in \"/\" \"/usr\" \"/usr/local\" \"/Library\" \"${PLIST_DIR}\"; do",
+        "for dir in \"/\" \"/usr\" \"/Library\" \"${PLIST_DIR}\"; do",
     );
     assert!(parents < first_sudo);
     assert!(
@@ -787,6 +782,24 @@ fn install_refuses_directories_others_can_write() {
             .nth(parents)
             .unwrap()
             .contains("require_root_only_dir \"${dir}\"")
+    );
+    assert_eq!(constant(&install, "USR_LOCAL"), "/usr/local");
+    assert_eq!(
+        format!("{}/libexec", constant(&install, "USR_LOCAL")),
+        BINARY_DIR,
+        "/usr/local is the folder right above the binary's"
+    );
+    let local_checks = lines_with(&install, "require_root_only_dir \"${USR_LOCAL}\"");
+    assert_eq!(
+        local_checks.len(),
+        2,
+        "before sudo when present, and after it may have been created"
+    );
+    assert!(parents < local_checks[0] && local_checks[0] < first_sudo);
+    assert_eq!(
+        install.lines().nth(local_checks[0] - 2).unwrap(),
+        "if [ -e \"${USR_LOCAL}\" ] || [ -L \"${USR_LOCAL}\" ]; then",
+        "a symlink there is checked (and refused), not taken for missing"
     );
 
     // The binary's directory may have to be created first, so it is
@@ -799,6 +812,26 @@ fn install_refuses_directories_others_can_write() {
         "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${BIN_DIR}\"",
     );
     assert!(created < checks[1]);
+
+    // A missing /usr/local is created by root, as root:wheel 0755, and
+    // only after the folders above it (/ and /usr) passed the check.
+    // It is then checked like one that was already there, before
+    // anything is created inside it.
+    let local_created = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${USR_LOCAL}\"",
+    );
+    assert_eq!(
+        install.lines().nth(local_created - 3).unwrap(),
+        "if [ ! -e \"${USR_LOCAL}\" ]; then"
+    );
+    assert!(parents < local_created && first_sudo < local_created);
+    assert!(local_created < local_checks[1] && local_checks[1] < created);
+    assert_eq!(
+        install.lines().nth(local_checks[1] - 1).unwrap(),
+        "require_root_only_dir \"${USR_LOCAL}\"",
+        "the check after creating is unconditional"
+    );
 
     // Nothing is stopped or written before the last check.
     let last_check = checks[1];
@@ -885,8 +918,21 @@ fn install_binary_goes_to_temp_name_then_mv() {
     assert!(rename < plist_copy && plist_copy < plist_rename);
 
     // Nothing else writes the destinations: the only `install` and `mv`
-    // lines are the ones above plus the directory creation.
-    assert_eq!(code_lines_with(&install, "/usr/bin/install ").len(), 3);
+    // lines are the ones above plus the creation of the two folders
+    // that may be missing (/usr/local and the binary's folder in it).
+    let made_dirs: Vec<usize> = ["${USR_LOCAL}", "${BIN_DIR}"]
+        .iter()
+        .map(|dir| {
+            only_line(
+                &install,
+                &format!("/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"{dir}\""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        code_lines_with(&install, "/usr/bin/install "),
+        [made_dirs[0], made_dirs[1], copy, plist_copy]
+    );
     assert_eq!(code_lines_with(&install, "/bin/mv ").len(), 2);
     assert!(code_lines_with(&install, "/bin/cp ").is_empty());
     assert!(code_lines_with(&install, "chmod").is_empty());
@@ -978,8 +1024,11 @@ fn install_echoes_each_step() {
     }
 }
 
+/// The files the uninstaller removes, as its two lists name them.
+const UNINSTALL_FILES: &str = "\"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"";
+
 #[test]
-fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
+fn uninstall_removes_binary_and_plist_and_keeps_log() {
     let uninstall = read(UNINSTALL);
     // Stops the job by plist path first.
     let by_path = only_line(
@@ -990,36 +1039,36 @@ fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
     let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
     assert!(by_path < wait && wait < removal);
 
-    // One loop removes exactly these files. The lock file and its
-    // folder have their own steps (see the next test), and nothing else
-    // is removed.
-    only_line(
-        &uninstall,
-        "for path in \"${BIN_DST}\" \"${PLIST_DST}\" \"${OLD_LOCK_FILE}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"; do",
-    );
-    let lock_removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${LOCK_FILE}\"");
-    assert_eq!(
-        code_lines_with(&uninstall, "/bin/rm "),
-        [removal, lock_removal]
-    );
+    // One loop removes exactly these files, and nothing else is
+    // removed: there is one `rm` in the whole script, no `rmdir`, and
+    // nothing recursive.
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    assert!(wait < list && list < removal);
+    assert_eq!(code_lines_with(&uninstall, "/bin/rm "), [removal]);
+    assert_eq!(code_lines_with(&uninstall, "rmdir"), Vec::<usize>::new());
     assert!(!uninstall.contains("rm -r"), "no recursive removal");
     assert!(!uninstall.contains("rm -fr"), "no recursive removal");
     assert!(!uninstall.contains("rm -R"), "no recursive removal");
     for line in uninstall.lines() {
-        if line.contains("for path in") || code_of(line).contains("/bin/rm") {
+        if line.contains("for path in")
+            || line.contains("plan_removal \"")
+            || code_of(line).contains("/bin/rm")
+        {
             assert!(!line.contains("LOG_FILE"), "the log must be kept: {line}");
         }
     }
     // It says where the kept log is.
     only_line(&uninstall, "printf 'Kept the log: %s\\n' \"${LOG_FILE}\"");
 
-    // Idempotent: removal is skipped for a path that is not there
-    // (dangling symlinks count as there), and the job is only stopped
-    // when launchd knows it.
+    // Idempotent: a path that is not there is skipped (dangling
+    // symlinks count as there), and the job is only stopped when
+    // launchd knows it.
     only_line(&uninstall, "[ -e \"${1}\" ] || [ -L \"${1}\" ]");
     let exists = lines_with(&uninstall, "if path_exists \"${path}\"; then");
-    assert_eq!(exists.len(), 2, "once before removing, once to verify");
+    assert_eq!(exists.len(), 2, "once when planning, once to verify");
     assert!(exists[0] < removal && removal < exists[1]);
+    assert!(function_body(&uninstall, "plan_removal").contains(lines[exists[0] - 1]));
     let loaded = lines_with(&uninstall, "if job_loaded_or_die \"");
     assert!(!loaded.is_empty() && loaded[0] < by_path);
     // It verifies the result instead of assuming it.
@@ -1029,101 +1078,442 @@ fn uninstall_removes_binary_plist_and_lock_and_keeps_log() {
 }
 
 #[test]
-fn uninstall_removes_the_lock_file_then_its_folder() {
+fn uninstall_never_touches_the_lock() {
+    // A watchdog started by hand holds the lock file open. If the
+    // uninstaller unlinked it, the next install would lock a new file
+    // at the same path and two watchdogs would run. So the lock file
+    // and its folder stay; macOS clears /var/run at boot, and an empty
+    // lock file does not stop the next install from taking the lock.
     let uninstall = read(UNINSTALL);
+    for gone in ["LOCK_FILE", "root_path_exists", "rmdir"] {
+        assert!(!uninstall.contains(gone), "`{gone}` must be gone");
+    }
+    // The lock folder is named in three places only: its constant, the
+    // question whether it is there, and the line that says it is kept.
+    // None of them runs anything as root.
     let lines: Vec<&str> = uninstall.lines().collect();
-    let wait = only_line(&uninstall, "wait_until_unloaded || die");
-
-    // Everything about the lock sits inside one block that is skipped
-    // when the folder is not there (idempotent, and no password needed
-    // when there is nothing to remove).
-    let dir_checks = lines_with(&uninstall, "if path_exists \"${LOCK_DIR}\"; then");
-    assert_eq!(dir_checks.len(), 2, "once before removing, once to verify");
-    let block = dir_checks[0];
-    assert_eq!(lines[block - 1], "if path_exists \"${LOCK_DIR}\"; then");
-    let block_end = block
-        + lines[block..]
-            .iter()
-            .position(|l| *l == "fi")
-            .expect("end of the lock block");
-    assert!(wait < block, "the job is stopped first");
-    let inside = |n: usize| block < n && n <= block_end;
-
-    // A symlink or a non-folder there is refused before root touches
-    // anything under that name.
-    let link = only_line(&uninstall, "  if [ -L \"${LOCK_DIR}\" ]; then");
-    assert!(
-        lines[link]
-            .trim_start()
-            .starts_with("die \"${LOCK_DIR} is a symlink")
-    );
-    let not_dir = only_line(&uninstall, "  if [ ! -d \"${LOCK_DIR}\" ]; then");
-    assert!(
-        lines[not_dir]
-            .trim_start()
-            .starts_with("die \"${LOCK_DIR} is not a folder")
-    );
-    assert!(inside(link) && inside(not_dir) && link < not_dir);
-    let lock_uses: Vec<usize> = code_lines_with(&uninstall, "/usr/bin/sudo ")
-        .into_iter()
-        .filter(|&n| lines[n - 1].contains("${LOCK_FILE}") || lines[n - 1].contains("${LOCK_DIR}"))
+    let uses: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| l.contains("LOCK_DIR"))
         .collect();
-    assert!(!lock_uses.is_empty());
-    for n in &lock_uses {
+    assert_eq!(
+        uses,
+        [
+            "readonly LOCK_DIR=\"/var/run/fseventsd-watchdog\"",
+            "if path_exists \"${LOCK_DIR}\"; then",
+            "  printf 'Kept the lock folder: %s\\n' \"${LOCK_DIR}\"",
+        ]
+    );
+    // Nothing under /var/run is ever handed to a command: the only
+    // mention outside comments is that constant.
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with('#') || line.starts_with("readonly LOCK_DIR=") {
+            continue;
+        }
+        assert!(!line.contains("/var/run"), "line {}: {line}", i + 1);
+    }
+    // The kept folder is reported after the removals, next to the log.
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    let kept = only_line(&uninstall, "printf 'Kept the lock folder: %s\\n'");
+    assert!(removal < kept);
+    // The summary says why it is kept and that it is harmless.
+    let said = lines[kept..kept + 3].join("\n");
+    assert!(said.contains("clears it"), "{said}");
+    assert!(said.contains("installing again"), "{said}");
+
+    // The README says the same.
+    let readme = read(README);
+    assert!(readme.contains("leaves the lock folder"), "README");
+    assert!(
+        !readme.contains("the launchd job file and the lock folder. It keeps"),
+        "README must not say the lock folder is removed"
+    );
+}
+
+// ---- Folders are checked before root deletes anything in them ----------
+//
+// `sudo rm <path>` resolves every folder in the path as root. If someone
+// else can change one of those folders, they can point the path at
+// another file. So the uninstaller applies the installer's check (a
+// real directory, owned by root, not writable by group or others, no
+// ACL entry that allows anything) to every folder above each file it
+// is about to remove, before it stops or removes anything.
+
+/// The functions of the folder check, in the order they are defined.
+const DIR_FUNCTIONS: &[&str] = &[
+    "die",
+    "path_exists",
+    "require_root_only_dir",
+    "require_root_only_parents",
+    "plan_removal",
+    "planned",
+];
+
+/// One folder the fake `stat`/`ls` describe as something other than a
+/// plain root-only directory.
+struct OddDir<'a> {
+    path: &'a str,
+    /// What `stat -f '%u %Lp %HT'` prints; `None`: `stat` fails.
+    stat: Option<&'a str>,
+    /// The extra `ls -lde` line (an ACL entry), if any.
+    acl: Option<&'a str>,
+}
+
+/// Runs `tail` in a fresh bash that has the uninstaller's folder-check
+/// functions defined, with `/usr/bin/stat` and `/bin/ls` replaced by
+/// fakes. The fakes describe every folder as `0 755 Directory` with no
+/// ACL, except `odd`. Each fake `stat` call is noted on stderr as
+/// `stat <path>`.
+///
+/// Panics instead of running if anything but shell builtins, the fakes
+/// and the copied functions would run.
+fn run_dir_functions(odd: Option<&OddDir<'_>>, tail: &str) -> ShellRun {
+    let script = read(UNINSTALL);
+    let mut copied = String::new();
+    let list = "planned_files=\":\"";
+    let found = script.lines().filter(|line| *line == list).count();
+    assert_eq!(found, 1, "one top-level `{list}` line");
+    copied += &format!("{list}\n");
+    let refusal = only_line(&script, "readonly REFUSAL=");
+    copied += script.lines().nth(refusal - 1).unwrap();
+    copied += "\n";
+    for name in DIR_FUNCTIONS {
+        copied += &function_text(&script, name);
+    }
+    let copied = copied
+        .replace("/usr/bin/stat", "fake_stat")
+        .replace("/bin/ls", "fake_ls");
+    for line in copied.lines() {
+        let code = code_of(line);
         assert!(
-            inside(*n) && *n > not_dir,
-            "line {n} must come after the checks"
+            !code.contains('/') && !code.contains("sudo"),
+            "refusing to run `{line}`"
         );
     }
 
-    // Only root can see into the folder, so root does the looking.
-    let body = function_body(&uninstall, "root_path_exists");
-    assert_eq!(
-        body.trim(),
-        "/usr/bin/sudo /bin/test -e \"${1}\" || /usr/bin/sudo /bin/test -L \"${1}\""
+    let (odd_path, odd_stat, odd_acl) = match odd {
+        Some(dir) => (
+            dir.path,
+            match dir.stat {
+                Some(text) => format!("printf '%s\\n' '{text}'"),
+                None => "return 1".to_owned(),
+            },
+            dir.acl.unwrap_or(""),
+        ),
+        None => ("no such folder", "return 1".to_owned(), ""),
+    };
+    let program = format!(
+        r#"set -euo pipefail
+fake_stat() {{
+  if [ "$#" -ne 3 ] || [ "${{1}}" != "-f" ] || [ "${{2}}" != "%u %Lp %HT" ]; then
+    exit 97
+  fi
+  printf 'stat %s\n' "${{3}}" >&2
+  case "${{3}}" in
+    '{odd_path}') {odd_stat} ;;
+    *) printf '0 755 Directory\n' ;;
+  esac
+}}
+fake_ls() {{
+  if [ "$#" -ne 2 ] || [ "${{1}}" != "-lde" ]; then
+    exit 97
+  fi
+  printf 'drwxr-xr-x  6 root  wheel  192 Dec  5 07:14 %s\n' "${{2}}"
+  case "${{2}}" in
+    '{odd_path}') printf '%s\n' '{odd_acl}' ;;
+  esac
+}}
+{copied}
+{tail}
+"#
     );
-
-    // The file: skipped if absent, removed, verified gone.
-    let file_checks = lines_with(&uninstall, "if root_path_exists \"${LOCK_FILE}\"; then");
-    assert_eq!(file_checks.len(), 2, "once before removing, once to verify");
-    let file_removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${LOCK_FILE}\"");
-    assert!(file_checks[0] < file_removal && file_removal < file_checks[1]);
-    let file_still = only_line(&uninstall, "die \"${LOCK_FILE} is still there\"");
-    assert_eq!(file_still, file_checks[1] + 1);
-
-    // The folder: removed with rmdir (which only removes an empty
-    // folder, and never follows a symlink), after the file, and
-    // verified gone.
-    let rmdirs = code_lines_with(&uninstall, "/bin/rmdir ");
-    assert_eq!(rmdirs.len(), 1);
-    let rmdir = rmdirs[0];
-    assert!(
-        lines[rmdir - 1]
-            .trim_start()
-            .starts_with("/usr/bin/sudo /bin/rmdir \"${LOCK_DIR}\" || die \""),
-        "{}",
-        lines[rmdir - 1]
-    );
-    assert!(file_still < rmdir && inside(rmdir));
-    let dir_check = dir_checks[1];
-    assert_eq!(
-        lines[dir_check - 1],
-        "  if path_exists \"${LOCK_DIR}\"; then"
-    );
-    let dir_still = only_line(&uninstall, "die \"${LOCK_DIR} is still there\"");
-    assert!(rmdir < dir_check);
-    assert_eq!(dir_still, dir_check + 1);
-    assert!(inside(dir_still));
-
-    // The folder is never handed to rm, and the summary counts it.
-    for n in code_lines_with(&uninstall, "/bin/rm ") {
-        assert!(!lines[n - 1].contains("LOCK_DIR"), "{}", lines[n - 1]);
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(&program)
+        .env_clear()
+        .output()
+        .expect("run bash");
+    ShellRun {
+        code: out.status.code(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
     }
-    assert!(
-        lines[dir_still + 1..block_end]
-            .iter()
-            .any(|l| l.trim() == "removed=1")
+}
+
+/// The folders the fake `stat` was asked about, in order.
+fn stat_calls(run: &ShellRun) -> Vec<&str> {
+    run.err
+        .lines()
+        .filter_map(|line| line.strip_prefix("stat "))
+        .collect()
+}
+
+const CHECK_BINARY: &str =
+    "require_root_only_parents \"/usr/local/libexec/fseventsd-watchdog\"\necho after";
+
+#[test]
+fn uninstall_checks_every_folder_above_a_file_from_the_root_down() {
+    let run = run_dir_functions(None, CHECK_BINARY);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
     );
+    assert_eq!(
+        stat_calls(&run),
+        ["/", "/usr", "/usr/local", "/usr/local/libexec"]
+    );
+
+    let plist = "require_root_only_parents \"/Library/LaunchDaemons/x.plist\"\necho after";
+    let run = run_dir_functions(None, plist);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
+    );
+    assert_eq!(
+        stat_calls(&run),
+        ["/", "/Library", "/Library/LaunchDaemons"]
+    );
+}
+
+#[test]
+fn uninstall_refuses_each_kind_of_folder_others_could_change() {
+    let uninstall = read(UNINSTALL);
+    let refusal = constant(&uninstall, "REFUSAL");
+    assert_eq!(refusal, "nothing was stopped or removed");
+    let acl = Some(" 0: user:someone allow add_file,add_subdirectory");
+    // (what is wrong, stat output, ACL line, the words of the refusal)
+    let cases: &[(&str, Option<&str>, Option<&str>, &str)] = &[
+        (
+            "a symlink",
+            Some("0 755 Symbolic Link"),
+            None,
+            "is not a plain directory (it is: Symbolic Link)",
+        ),
+        (
+            "an ordinary file",
+            Some("0 644 Regular File"),
+            None,
+            "is not a plain directory (it is: Regular File)",
+        ),
+        (
+            "owned by a user",
+            Some("501 755 Directory"),
+            None,
+            "is not owned by root (owner uid 501)",
+        ),
+        (
+            "group-writable",
+            Some("0 775 Directory"),
+            None,
+            "is writable by its group or by everyone (mode 775)",
+        ),
+        (
+            "world-writable",
+            Some("0 757 Directory"),
+            None,
+            "is writable by its group or by everyone (mode 757)",
+        ),
+        (
+            "a mode that is not three digits",
+            Some("0 1777 Directory"),
+            None,
+            "cannot read the permissions of",
+        ),
+        (
+            "an ACL entry that allows",
+            Some("0 755 Directory"),
+            acl,
+            "has an access-control entry that allows other users in",
+        ),
+        ("cannot be inspected", None, None, "cannot inspect"),
+    ];
+    // Wherever in the path the odd folder is: the top, the middle, or
+    // the folder the file is in.
+    let chain = ["/", "/usr", "/usr/local", "/usr/local/libexec"];
+    for (depth, path) in chain.iter().enumerate() {
+        for (name, stat, acl, words) in cases {
+            let odd = OddDir {
+                path,
+                stat: *stat,
+                acl: *acl,
+            };
+            let run = run_dir_functions(Some(&odd), CHECK_BINARY);
+            let what = format!("{path} {name}: {run:?}");
+            assert_eq!(run.code, Some(1), "{what}");
+            assert_eq!(run.out, "", "nothing after the refusal may run: {what}");
+            let error = run
+                .err
+                .lines()
+                .find(|line| line.starts_with("ERROR: "))
+                .unwrap_or_else(|| panic!("no error line: {what}"));
+            assert!(error.contains(words), "{what}");
+            assert!(error.contains(path), "the folder is named: {what}");
+            assert!(
+                error.ends_with(&format!("; {refusal}")),
+                "says that nothing was done: {what}"
+            );
+            // It stops at the first folder that fails.
+            assert_eq!(stat_calls(&run), chain[..=depth], "{what}");
+        }
+    }
+}
+
+#[test]
+fn uninstall_and_install_use_the_same_folder_check() {
+    let install = read(INSTALL);
+    let uninstall = read(UNINSTALL);
+    assert_eq!(
+        function_text(&uninstall, "require_root_only_dir"),
+        function_text(&install, "require_root_only_dir"),
+        "one check, word for word, in both scripts"
+    );
+    // Each script ends the refusal in its own words.
+    assert_eq!(constant(&install, "REFUSAL"), "refusing to install");
+    let body = function_body(&install, "require_root_only_dir");
+    assert_eq!(body.matches("die \"").count(), 7, "{body}");
+    assert_eq!(
+        body.matches("; ${REFUSAL}\"").count(),
+        7,
+        "every refusal ends with it: {body}"
+    );
+}
+
+/// A new, empty directory for one test, and its path without symlinks.
+fn scratch_dir(name: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("fsw-scripts-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    let dir = dir.canonicalize().expect("canonical scratch dir");
+    let text = dir.to_str().expect("utf-8 path").to_owned();
+    assert!(!text.contains('\''), "the path is put in single quotes");
+    text
+}
+
+/// A shell line that prints `name` if `planned` says the file is listed.
+fn say_if_planned(path: &str, name: &str) -> String {
+    format!("if planned '{path}'; then echo {name}; fi\n")
+}
+
+#[test]
+fn uninstall_plans_only_files_that_exist_under_checked_folders() {
+    let dir = scratch_dir("plan");
+    let present = format!("{dir}/present");
+    let dangling = format!("{dir}/dangling");
+    let absent = format!("{dir}/absent");
+    std::fs::write(&present, "").unwrap();
+    std::os::unix::fs::symlink(format!("{dir}/nowhere"), &dangling).unwrap();
+
+    // A file that is not there: skipped quietly, without looking at
+    // any folder, and not listed.
+    let tail = format!(
+        "plan_removal '{absent}'\n{}echo after",
+        say_if_planned(&absent, "absent")
+    );
+    let run = run_dir_functions(None, &tail);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "after\n"),
+        "{run:?}"
+    );
+    assert_eq!(run.err, "", "no folder is looked at for an absent file");
+
+    // Files that are there (a dangling symlink counts) are listed after
+    // every folder above them passed; the absent one between them is not.
+    let tail = format!(
+        "plan_removal '{present}' '{absent}' '{dangling}'\n{}{}{}{}echo after",
+        say_if_planned(&present, "present"),
+        say_if_planned(&absent, "absent"),
+        say_if_planned(&dangling, "dangling"),
+        // Only whole paths match, never a prefix of one.
+        say_if_planned(&format!("{dir}/pres"), "prefix"),
+    );
+    let run = run_dir_functions(None, &tail);
+    assert_eq!(
+        (run.code, run.out.as_str()),
+        (Some(0), "present\ndangling\nafter\n"),
+        "{run:?}"
+    );
+    let calls = stat_calls(&run);
+    assert_eq!(calls.first(), Some(&"/"));
+    assert_eq!(calls.last(), Some(&dir.as_str()));
+    assert_eq!(calls.iter().filter(|c| **c == dir).count(), 2, "{calls:?}");
+
+    // A folder above an existing file fails the check: the script
+    // stops there. Nothing is listed, and nothing after it runs.
+    for odd_path in [dir.as_str(), "/"] {
+        let odd = OddDir {
+            path: odd_path,
+            stat: Some("501 755 Directory"),
+            acl: None,
+        };
+        let run = run_dir_functions(Some(&odd), &tail);
+        assert_eq!(run.code, Some(1), "{run:?}");
+        assert_eq!(run.out, "", "{run:?}");
+        assert!(
+            run.err.contains(&format!(
+                "ERROR: {odd_path} is not owned by root (owner uid 501); nothing was stopped or removed\n"
+            )),
+            "{run:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninstall_checks_folders_before_it_stops_or_removes_anything() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+
+    // The plan: every file the uninstaller may remove, looked at once,
+    // before anything is changed.
+    let plan = only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
+    assert_eq!(lines[plan - 1], format!("plan_removal {UNINSTALL_FILES}"));
+    let start = only_line(&uninstall, "removed=0");
+    let first_ask = main_flow_questions(&uninstall)[0];
+    assert!(plan < start && start < first_ask);
+    // No root command runs before the plan, so "nothing was stopped or
+    // removed" is true when a folder is refused.
+    let sudo_lines = code_lines_with(&uninstall, "/usr/bin/sudo ");
+    assert!(!sudo_lines.is_empty());
+    for n in &sudo_lines {
+        assert!(plan < *n, "line {n}: sudo before the folder check");
+    }
+
+    // In the plan, a file is listed only after its folders passed.
+    let body = function_body(&uninstall, "plan_removal");
+    let body_lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let exists = body_lines
+        .iter()
+        .position(|l| *l == "if path_exists \"${path}\"; then")
+        .expect("looks whether the file is there");
+    assert_eq!(
+        body_lines[exists + 1..exists + 4],
+        [
+            "require_root_only_parents \"${path}\"",
+            "planned_files=\"${planned_files}${path}:\"",
+            "fi"
+        ]
+    );
+    assert_eq!(lines_with(&uninstall, "planned_files=\"").len(), 2);
+
+    // The removal loop goes over the same files, and removes one only
+    // if the plan listed it: a file that appeared later, under folders
+    // nobody checked, is left alone.
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    assert_eq!(lines[list], "  if planned \"${path}\"; then");
+    let removal = only_line(&uninstall, "/usr/bin/sudo /bin/rm -f \"${path}\"");
+    assert!(list < removal);
+    let guard_end = list
+        + 1
+        + lines[list + 1..]
+            .iter()
+            .position(|l| *l == "  fi")
+            .expect("end of the planned block");
+    assert!(removal < guard_end, "the rm is inside the planned block");
+    assert_eq!(lines[guard_end + 1], "done");
 }
 
 #[test]

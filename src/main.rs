@@ -1,6 +1,8 @@
-//! The `fseventsd-watchdog` binary: installs the SIGTERM handler and
-//! calls [`fseventsd_watchdog::cli::run`]. Everything else is in the
-//! library.
+//! The `fseventsd-watchdog` binary: calls
+//! [`fseventsd_watchdog::cli::run`], handing it the function that
+//! installs the SIGTERM handler. `run` calls it in daemon mode only, so
+//! `--check` and the other one-shot modes end on SIGTERM as any program
+//! does. Everything else is in the library.
 
 use std::io::{stderr, stdout};
 use std::os::raw::c_int;
@@ -18,7 +20,8 @@ extern "C" fn on_term(_signal: c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-/// Makes SIGTERM set [`STOP`] instead of killing the process.
+/// Makes SIGTERM set [`STOP`] instead of killing the process. Called
+/// by `cli::run`, in daemon mode only.
 fn install_sigterm_handler() {
     // SAFETY: `sigaction` is a plain C struct for which all-zero bytes
     // are valid; we then set only the handler and an empty mask. The
@@ -35,7 +38,6 @@ fn install_sigterm_handler() {
 }
 
 fn main() {
-    install_sigterm_handler();
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Locked stdout is line-buffered: each log line reaches launchd's
     // log file as soon as it is written.
@@ -43,6 +45,7 @@ fn main() {
         &PRODUCTION,
         &args,
         &STOP,
+        &install_sigterm_handler,
         &mut stdout().lock(),
         &mut stderr().lock(),
     );

@@ -8,8 +8,10 @@
 //!    signal nothing.
 //! 3. Log `restart`, then send SIGTERM.
 //! 4. Wait up to 10 s for that same process to exit.
-//! 5. Still running? Check identity again, send SIGKILL, wait up to 5 s.
-//! 6. Ask launchd once a second for a new pid, within 50 s of SIGTERM.
+//! 5. Not known to have exited? Check identity again, send SIGKILL,
+//!    wait up to 5 s.
+//! 6. Ask launchd once a second for a new instance (another pid, or the
+//!    same pid with another start time), within 50 s of SIGTERM.
 //!
 //! After SIGTERM the sequence always runs to the end: it only uses the
 //! clock's non-interruptible sleep, the caller passes a `Launchd` that
@@ -60,22 +62,42 @@ pub enum RestartOutcome {
         /// `true`: stopped before SIGKILL, after SIGTERM had been sent.
         term_sent: bool,
     },
-    /// Sending SIGTERM or SIGKILL failed.
-    SignalFailed(OsError),
+    /// Sending a signal failed.
+    SignalFailed {
+        /// The signal that could not be sent. `Term`: nothing reached
+        /// fseventsd. `Kill`: SIGTERM had been delivered before.
+        signal: Sig,
+        /// Why `kill` failed.
+        error: OsError,
+    },
     /// The watchdog was asked to stop before SIGTERM was sent, so the
     /// attempt was dropped: nothing was signalled and nothing logged.
     Abandoned,
 }
 
 impl RestartOutcome {
-    /// Whether a SIGTERM was attempted. The caller starts the cooldown
-    /// and counts the attempt toward the rate warning only when this is
-    /// true.
+    /// Whether a SIGTERM was attempted, delivered or not. The caller
+    /// starts the cooldown and counts the attempt toward the rate
+    /// warning only when this is true.
     pub fn sent_term(&self) -> bool {
         match self {
             RestartOutcome::Relaunched { .. }
             | RestartOutcome::NotBack
-            | RestartOutcome::SignalFailed(_) => true,
+            | RestartOutcome::SignalFailed { .. } => true,
+            RestartOutcome::Aborted { term_sent, .. } => *term_sent,
+            RestartOutcome::Abandoned => false,
+        }
+    }
+
+    /// Whether SIGTERM actually reached fseventsd: `kill` accepted it.
+    /// False when the send itself failed, and when it was never tried.
+    /// What happened afterwards (a failed SIGKILL, no relaunch) does
+    /// not change the answer. The caller settles a pending warning only
+    /// when this is true.
+    pub fn term_delivered(&self) -> bool {
+        match self {
+            RestartOutcome::Relaunched { .. } | RestartOutcome::NotBack => true,
+            RestartOutcome::SignalFailed { signal, .. } => *signal == Sig::Kill,
             RestartOutcome::Aborted { term_sent, .. } => *term_sent,
             RestartOutcome::Abandoned => false,
         }
@@ -219,7 +241,7 @@ pub fn restart<L: Launchd, P: Procs, S: Signals, C: Clock>(
     write_line(log, &line);
     let term_at = ctx.clock.monotonic();
     if let Err(error) = ctx.signals.send(t.pid, Sig::Term) {
-        return signal_failed(ctx, log, t, "sigterm", error);
+        return signal_failed(ctx, log, t, Sig::Term, error);
     }
 
     // From here on: non-interruptible sleeps only.
@@ -229,7 +251,7 @@ pub fn restart<L: Launchd, P: Procs, S: Signals, C: Clock>(
             return abort(ctx, log, why, true);
         }
         if let Err(error) = ctx.signals.send(t.pid, Sig::Kill) {
-            return signal_failed(ctx, log, t, "sigkill", error);
+            return signal_failed(ctx, log, t, Sig::Kill, error);
         }
         sigkill = true;
         // Whether or not it is gone after this wait, the next step is
@@ -263,37 +285,60 @@ fn abort<L: Launchd, P: Procs, S: Signals, C: Clock>(
     RestartOutcome::Aborted { reason, term_sent }
 }
 
-/// Logs a failed `kill` and builds the outcome. `what` is `sigterm` or
-/// `sigkill`.
+/// Logs a failed `kill` (as `what=sigterm` or `what=sigkill`) and
+/// builds the outcome.
 fn signal_failed<L: Launchd, P: Procs, S: Signals, C: Clock>(
     ctx: &RestartCtx<'_, L, P, S, C>,
     log: &mut impl Write,
     t: &Target,
-    what: &str,
+    signal: Sig,
     error: OsError,
 ) -> RestartOutcome {
+    let what = match signal {
+        Sig::Term => "sigterm",
+        Sig::Kill => "sigkill",
+    };
     let line = LogLine::new(ctx.clock.wall(), Level::Error, Event::Error)
         .kv("what", what)
         .kv("pid", t.pid)
         .kv("detail", bounded(&error.to_string()))
         .hint(error.hint());
     write_line(log, &line);
-    RestartOutcome::SignalFailed(error)
+    RestartOutcome::SignalFailed { signal, error }
 }
 
-/// Whether the target itself is still running: the pid exists *and* a
-/// fresh snapshot shows the target's start time. A reused pid, or a
-/// start time that cannot be read, counts as "not running", so nothing
-/// further is ever sent to it.
-fn still_running<L: Launchd, P: Procs, S: Signals, C: Clock>(
+/// Whether the target is known to have exited: its pid is gone, or a
+/// fresh snapshot shows the pid now belongs to a process with another
+/// start time (a reused pid).
+///
+/// A start time that cannot be read proves neither: the answer is
+/// `false`, and the caller asks again. It is never taken for an exit
+/// (a live fseventsd that ignores SIGTERM would then escape SIGKILL),
+/// and never for "still our target" either: before SIGKILL the full
+/// identity check runs, and that fails on an unreadable start time.
+fn has_exited<L: Launchd, P: Procs, S: Signals, C: Clock>(
     ctx: &RestartCtx<'_, L, P, S, C>,
     t: &Target,
 ) -> bool {
-    ctx.procs.is_alive(t.pid) && ctx.procs.snapshot(t.pid).start == Ok(t.start)
+    !ctx.procs.is_alive(t.pid)
+        || matches!(ctx.procs.snapshot(t.pid).start, Ok(start) if start != t.start)
+}
+
+/// Whether `pid`, which launchd reports as the running instance, is a
+/// new instance and not the target: another pid, or the target's pid
+/// with another start time (launchd's new instance got the old pid).
+/// The same start time, or one that cannot be read, is not proof of a
+/// new instance.
+fn is_replacement<L: Launchd, P: Procs, S: Signals, C: Clock>(
+    ctx: &RestartCtx<'_, L, P, S, C>,
+    t: &Target,
+    pid: Pid,
+) -> bool {
+    pid != t.pid || matches!(ctx.procs.snapshot(pid).start, Ok(start) if start != t.start)
 }
 
 /// Checks every [`SIGTERM_POLL`] whether the target has exited, for up
-/// to `limit`. Returns `true` as soon as it has.
+/// to `limit`. Returns `true` as soon as it is known to have.
 fn wait_for_exit<L: Launchd, P: Procs, S: Signals, C: Clock>(
     ctx: &RestartCtx<'_, L, P, S, C>,
     t: &Target,
@@ -301,7 +346,7 @@ fn wait_for_exit<L: Launchd, P: Procs, S: Signals, C: Clock>(
 ) -> bool {
     let began = ctx.clock.monotonic();
     loop {
-        if !still_running(ctx, t) {
+        if has_exited(ctx, t) {
             return true;
         }
         if ctx.clock.monotonic().saturating_sub(began) >= limit {
@@ -320,8 +365,8 @@ fn budget_left<L: Launchd, P: Procs, S: Signals, C: Clock>(
     POST_SIGTERM_BUDGET.saturating_sub(spent)
 }
 
-/// Asks launchd every [`RELAUNCH_POLL`] for a pid other than the
-/// target's, and logs the result.
+/// Asks launchd every [`RELAUNCH_POLL`] for a new instance (see
+/// [`is_replacement`]), and logs the result.
 ///
 /// A poll is only started while at least one full `launchctl` deadline
 /// of the budget remains, so even a `launchctl` call that uses its whole
@@ -342,7 +387,7 @@ fn await_relaunch<L: Launchd, P: Procs, S: Signals, C: Clock>(
         match ctx.launchd.job(ctx.cfg.fseventsd_label) {
             Ok(job) => {
                 last_error = None;
-                if let Some(new_pid) = job.pid.filter(|pid| *pid != t.pid) {
+                if let Some(new_pid) = job.pid.filter(|pid| is_replacement(ctx, t, *pid)) {
                     let after = ctx.clock.monotonic().saturating_sub(term_at);
                     let line = LogLine::new(ctx.clock.wall(), Level::Info, Event::Restarted)
                         .kv("new_pid", new_pid)

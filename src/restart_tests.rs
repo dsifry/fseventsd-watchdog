@@ -486,9 +486,17 @@ fn signal_error_is_signalfailed() {
 
     let outcome = w.restart();
 
-    assert_eq!(outcome, RestartOutcome::SignalFailed(refused));
+    assert_eq!(
+        outcome,
+        RestartOutcome::SignalFailed {
+            signal: Sig::Term,
+            error: refused
+        }
+    );
     // The attempt counts: the caller starts the cooldown.
     assert!(outcome.sent_term());
+    // But nothing reached fseventsd: the caller keeps its warning.
+    assert!(!outcome.term_delivered());
     assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
     assert_eq!(
         w.bodies(),
@@ -623,8 +631,16 @@ fn kill_send_fails() {
 
     let outcome = w.restart();
 
-    assert_eq!(outcome, RestartOutcome::SignalFailed(gone));
+    assert_eq!(
+        outcome,
+        RestartOutcome::SignalFailed {
+            signal: Sig::Kill,
+            error: gone
+        }
+    );
     assert!(outcome.sent_term());
+    // SIGTERM did reach fseventsd; the failed SIGKILL does not undo that.
+    assert!(outcome.term_delivered());
     assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term), (pid(OLD), Sig::Kill)]);
     assert_eq!(
         w.bodies(),
@@ -700,25 +716,93 @@ fn pid_reused_during_term_wait_counts_as_exited() {
     assert_eq!(w.procs.is_alive_calls(), 1);
 }
 
+/// A snapshot of the target whose start time cannot be read.
+fn start_unreadable() -> Snapshot {
+    Snapshot {
+        start: Err(errno("proc_pidinfo", libc::EIO)),
+        ..good_snapshot()
+    }
+}
+
 #[test]
-fn unreadable_start_during_term_wait_counts_as_exited() {
+fn one_unreadable_start_during_term_wait_is_not_proof_of_exit() {
     let w = World::new();
-    w.launchd_says(&[Some(OLD), Some(NEW)]);
-    // Alive (for example an unreaped zombie) but its start time can no
-    // longer be read: identity is not verified, so no further signal.
-    w.procs.set_snapshot_after(
-        1,
-        pid(OLD),
-        Snapshot {
-            start: Err(errno("proc_pidinfo", libc::ESRCH)),
-            ..good_snapshot()
-        },
-    );
+    // Both identity checks pass, then the new instance appears.
+    w.launchd_says(&[Some(OLD), Some(OLD), Some(NEW)]);
+    // fseventsd ignores SIGTERM. One start-time read fails (the first
+    // "still running?" look), every later one works again.
+    w.procs.set_snapshot_after(1, pid(OLD), start_unreadable());
+    w.procs.set_snapshot_after(2, pid(OLD), good_snapshot());
+    w.procs.set_alive_after(TERM_WAIT_CHECKS, pid(OLD), false);
 
     let outcome = w.restart();
 
-    assert!(matches!(outcome, RestartOutcome::Relaunched { .. }));
+    assert_eq!(
+        w.sent(),
+        vec![(pid(OLD), Sig::Term), (pid(OLD), Sig::Kill)],
+        "a live fseventsd that ignores SIGTERM must still get SIGKILL"
+    );
+    assert_eq!(w.signals.sent()[1].at, secs(10), "after the full wait");
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(NEW),
+            after: secs(10)
+        }
+    );
+    assert_eq!(w.procs.is_alive_calls(), TERM_WAIT_CHECKS + 1);
+}
+
+#[test]
+fn start_unreadable_for_the_whole_term_wait_aborts_before_kill() {
+    let w = World::new();
+    w.launchd_says(&[Some(OLD)]);
+    // Alive, but from the first look on its start time cannot be read:
+    // not known to have exited, and not verified either.
+    w.procs.set_snapshot_after(1, pid(OLD), start_unreadable());
+
+    let outcome = w.restart();
+
+    // The wait runs its full 10 s, then the full identity check (which
+    // needs the start time) refuses SIGKILL.
+    assert_eq!(
+        outcome,
+        RestartOutcome::Aborted {
+            reason: format!("start: proc_pidinfo failed: errno {}", libc::EIO),
+            term_sent: true
+        }
+    );
+    assert_eq!(
+        w.sent(),
+        vec![(pid(OLD), Sig::Term)],
+        "never SIGKILL a process whose identity is not verified"
+    );
+    assert_eq!(w.procs.is_alive_calls(), TERM_WAIT_CHECKS);
+    assert_eq!(w.clock.monotonic(), secs(10));
+    // Two identity checks, no relaunch polling.
+    assert_eq!(w.launchd.calls().len(), 2);
+}
+
+#[test]
+fn unreadable_start_then_gone_counts_as_exited() {
+    let w = World::new();
+    w.launchd_says(&[Some(OLD), Some(NEW)]);
+    // The first look cannot read the start time; by the second look,
+    // 250 ms later, the process is gone.
+    w.procs.set_snapshot_after(1, pid(OLD), start_unreadable());
+    w.procs.set_alive_after(1, pid(OLD), false);
+
+    let outcome = w.restart();
+
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(NEW),
+            after: ms(250)
+        }
+    );
     assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
+    assert_eq!(w.procs.is_alive_calls(), 2);
 }
 
 // ---------------------------------------------------------------------
@@ -1018,6 +1102,38 @@ fn stop_after_term_completes_the_sequence() {
 // RestartOutcome
 // ---------------------------------------------------------------------
 
+/// A failed send of `signal`.
+fn signal_failed(signal: Sig) -> RestartOutcome {
+    RestartOutcome::SignalFailed {
+        signal,
+        error: errno("kill", libc::EPERM),
+    }
+}
+
+#[test]
+fn term_delivered_for_each_outcome() {
+    let aborted = |term_sent| RestartOutcome::Aborted {
+        reason: "pid: changed".to_owned(),
+        term_sent,
+    };
+    assert!(
+        RestartOutcome::Relaunched {
+            new_pid: pid(NEW),
+            after: secs(1)
+        }
+        .term_delivered()
+    );
+    assert!(RestartOutcome::NotBack.term_delivered());
+    // The one case where an attempt is not a delivery: SIGTERM itself
+    // could not be sent.
+    assert!(!signal_failed(Sig::Term).term_delivered());
+    // SIGKILL is only tried after SIGTERM went out.
+    assert!(signal_failed(Sig::Kill).term_delivered());
+    assert!(aborted(true).term_delivered());
+    assert!(!aborted(false).term_delivered());
+    assert!(!RestartOutcome::Abandoned.term_delivered());
+}
+
 #[test]
 fn sent_term_for_each_outcome() {
     let aborted = |term_sent| RestartOutcome::Aborted {
@@ -1032,8 +1148,94 @@ fn sent_term_for_each_outcome() {
         .sent_term()
     );
     assert!(RestartOutcome::NotBack.sent_term());
-    assert!(RestartOutcome::SignalFailed(errno("kill", libc::EPERM)).sent_term());
+    assert!(signal_failed(Sig::Term).sent_term());
+    assert!(signal_failed(Sig::Kill).sent_term());
     assert!(aborted(true).sent_term());
     assert!(!aborted(false).sent_term());
     assert!(!RestartOutcome::Abandoned.sent_term());
+}
+
+// ---------------------------------------------------------------------
+// A replacement that reuses the target's pid
+// ---------------------------------------------------------------------
+
+/// When the replacement instance started: five seconds after `WALL`.
+const NEW_START: UtcMicros = UtcMicros(WALL.0 + 5_000_000);
+
+#[test]
+fn replacement_reusing_the_pid_is_recognised_by_its_start_time() {
+    let w = World::new();
+    // launchd reports the same pid before and after.
+    w.launchd_says(&[Some(OLD)]);
+    // The target exits on SIGTERM; after the identity check's snapshot
+    // the pid belongs to a new instance with a later start.
+    w.procs.set_alive(pid(OLD), false);
+    w.procs
+        .set_snapshot_after(1, pid(OLD), snapshot(1, NEW_START, 0, w.cfg.fseventsd_path));
+
+    let outcome = w.restart();
+
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(OLD),
+            after: Duration::ZERO
+        }
+    );
+    assert_eq!(
+        w.bodies(),
+        vec![
+            RESTART_LINE,
+            "INFO restarted new_pid=1234 after_ms=0 sigkill=false"
+        ]
+    );
+    assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
+}
+
+#[test]
+fn replacement_reusing_the_pid_is_recognised_on_a_later_poll() {
+    let w = World::new();
+    // launchd has nothing for one poll, then reports the old pid again.
+    w.launchd_says(&[Some(OLD), None, Some(OLD)]);
+    w.procs.set_alive(pid(OLD), false);
+    w.procs
+        .set_snapshot_after(1, pid(OLD), snapshot(1, NEW_START, 0, w.cfg.fseventsd_path));
+
+    let outcome = w.restart();
+
+    assert_eq!(
+        outcome,
+        RestartOutcome::Relaunched {
+            new_pid: pid(OLD),
+            after: secs(1)
+        }
+    );
+}
+
+#[test]
+fn same_pid_with_the_same_start_is_not_a_relaunch() {
+    let w = World::new();
+    // The target never goes away: same pid, same start, to the end.
+    w.launchd_says(&[Some(OLD)]);
+
+    let outcome = w.restart();
+
+    assert_eq!(outcome, RestartOutcome::NotBack);
+    assert_eq!(w.log.lines().len(), 2);
+    assert!(w.bodies()[1].starts_with("ERROR error what=relaunch pid=1234"));
+}
+
+#[test]
+fn same_pid_with_an_unreadable_start_is_not_a_relaunch() {
+    let w = World::new();
+    w.launchd_says(&[Some(OLD)]);
+    // Gone (as far as `is_alive` says), launchd still reports the pid,
+    // and nothing about it can be read: no proof of a new instance.
+    w.procs.set_alive(pid(OLD), false);
+    w.procs.set_snapshot_after(1, pid(OLD), start_unreadable());
+
+    let outcome = w.restart();
+
+    assert_eq!(outcome, RestartOutcome::NotBack);
+    assert_eq!(w.sent(), vec![(pid(OLD), Sig::Term)]);
 }

@@ -1,8 +1,9 @@
 //! The command line: argument parsing and the top-level `run`.
 //!
 //! `run` builds the real adapters from a [`Config`] and hands them to the
-//! daemon loop or to `--check`. It takes the output streams and the stop
-//! flag as parameters so tests can drive it in-process.
+//! daemon loop or to `--check`. It takes the output streams, the stop
+//! flag and the daemon-only setup as parameters so tests can drive it
+//! in-process.
 
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
@@ -73,10 +74,18 @@ pub fn parse_args(args: &[String]) -> Result<Mode, String> {
 /// only usage errors. The daemon's `out` should be line-buffered (a
 /// locked `stdout`, never a `BufWriter`) so every log line is written
 /// when it is produced.
+///
+/// `daemon_setup` runs once, first thing, in daemon mode and in no
+/// other mode. `main` passes the function that makes SIGTERM set `stop`
+/// instead of ending the process. Only the daemon loop reads `stop`;
+/// the one-shot modes (`--check`, `--version`, `--help`, a usage error)
+/// must keep the default SIGTERM behaviour, or a `--check` waiting on
+/// its log search could not be stopped with SIGTERM.
 pub fn run(
     cfg: &Config,
     args: &[String],
     stop: &AtomicBool,
+    daemon_setup: &dyn Fn(),
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
@@ -94,7 +103,10 @@ pub fn run(
             0
         }
         Ok(Mode::Check { verbose }) => run_check(cfg, stop, verbose, out),
-        Ok(Mode::Daemon) => run_daemon(cfg, stop, out),
+        Ok(Mode::Daemon) => {
+            daemon_setup();
+            run_daemon(cfg, stop, out)
+        }
     }
 }
 

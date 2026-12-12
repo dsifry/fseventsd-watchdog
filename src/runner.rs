@@ -5,13 +5,16 @@
 //! group (the child and anything it started) is killed, then the child is
 //! reaped. stdout and stderr are read on two threads while the main
 //! thread waits, so a child that fills one pipe cannot stall the other.
+//! If one of those threads cannot be started, the child is killed and
+//! reaped and the call fails with an error instead of a panic.
 
 use crate::os::killpg_raw;
 use crate::types::{OsError, Pid};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{Scope, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 /// How often the runner checks whether the child has exited.
@@ -36,9 +39,78 @@ pub struct ChildOutput {
     pub elapsed: Duration,
 }
 
+/// What one reader thread returns: the bytes kept, and whether the
+/// pipe held more than the cap.
+type Captured = (Vec<u8>, bool);
+
+/// A running reader thread.
+type Reader<'scope> = ScopedJoinHandle<'scope, Captured>;
+
+/// What starting a reader thread is called in an error.
+const START_READER: &str = "start an output reader thread";
+
+/// The work of one reader thread: read `pipe` to its end, keeping at
+/// most `cap` bytes.
+pub(crate) struct ReaderJob<'env> {
+    pipe: Box<dyn Read + Send>,
+    cap: usize,
+    shared: Shared<'env>,
+}
+
+/// Starts the reader threads. A trait so that a test can make a start
+/// fail; [`OsThreads`] is the real one.
+pub(crate) trait Threads {
+    /// Starts a thread in `scope` that does `job`. The OS can refuse
+    /// (it has a limit on threads); that is the error.
+    fn spawn_reader<'scope, 'env>(
+        &self,
+        scope: &'scope Scope<'scope, 'env>,
+        job: ReaderJob<'env>,
+    ) -> io::Result<Reader<'scope>>;
+}
+
+/// Real threads, from the operating system.
+pub(crate) struct OsThreads;
+
+impl Threads for OsThreads {
+    fn spawn_reader<'scope, 'env>(
+        &self,
+        scope: &'scope Scope<'scope, 'env>,
+        mut job: ReaderJob<'env>,
+    ) -> io::Result<Reader<'scope>> {
+        // Unlike `Scope::spawn`, this returns the error instead of
+        // panicking when the thread cannot be created.
+        std::thread::Builder::new().spawn_scoped(scope, move || {
+            read_capped(&mut job.pipe, job.cap, job.shared)
+        })
+    }
+}
+
+/// The error for a reader thread that could not be started.
+fn reader_start_error(error: &io::Error) -> OsError {
+    OsError::Errno {
+        op: START_READER,
+        errno: error.raw_os_error().unwrap_or(0),
+    }
+}
+
+/// Kills the child's process group and reaps the child, after a reader
+/// thread could not be started. Returns the error to report.
+///
+/// This must happen before any reader that did start is joined (which
+/// leaving the thread scope does too): a reader only finishes when its
+/// pipe closes, and the child holds the pipe open while it runs.
+fn give_up(child: &mut Child, error: &io::Error) -> OsError {
+    kill_group(child);
+    child.wait().expect("wait on our own unreaped child");
+    reader_start_error(error)
+}
+
 /// Runs `cmd` (an absolute path) with `args` and waits for it.
 ///
 /// - Spawn failure → `Spawn`.
+/// - A thread to read the output cannot be started → `Errno` (the
+///   child's process group is killed and the child reaped first).
 /// - More than `cap` bytes on stdout or stderr → `OutputCapped` (the
 ///   child's process group is killed).
 /// - `deadline` passes, or `stop` is `Some` and becomes set → `Timeout`
@@ -54,6 +126,18 @@ pub fn run(
     cap: usize,
     stop: Option<&AtomicBool>,
 ) -> Result<ChildOutput, OsError> {
+    run_with(cmd, args, deadline, cap, stop, &OsThreads)
+}
+
+/// [`run`], with the reader threads started through `threads`.
+pub(crate) fn run_with(
+    cmd: &'static str,
+    args: &[&str],
+    deadline: Duration,
+    cap: usize,
+    stop: Option<&AtomicBool>,
+    threads: &dyn Threads,
+) -> Result<ChildOutput, OsError> {
     let started = Instant::now();
     let mut child = Command::new(cmd)
         .args(args)
@@ -68,23 +152,36 @@ pub fn run(
             cmd,
             errno: e.raw_os_error().unwrap_or(0),
         })?;
-    let mut out_pipe = child.stdout.take().expect("stdout was set to piped");
-    let mut err_pipe = child.stderr.take().expect("stderr was set to piped");
+    let out_pipe = child.stdout.take().expect("stdout was set to piped");
+    let err_pipe = child.stderr.take().expect("stderr was set to piped");
     let over_cap = AtomicBool::new(false);
     let readers_done = AtomicUsize::new(0);
     let shared = Shared {
         over_cap: &over_cap,
         readers_done: &readers_done,
     };
+    let job = |pipe: Box<dyn Read + Send>| ReaderJob { pipe, cap, shared };
 
     let (status, killed, out, err) = std::thread::scope(|s| {
-        let out_reader = s.spawn(move || read_capped(&mut out_pipe, cap, shared));
-        let err_reader = s.spawn(move || read_capped(&mut err_pipe, cap, shared));
+        let out_reader = match threads.spawn_reader(s, job(Box::new(out_pipe))) {
+            Ok(reader) => reader,
+            Err(error) => return Err(give_up(&mut child, &error)),
+        };
+        let err_reader = match threads.spawn_reader(s, job(Box::new(err_pipe))) {
+            Ok(reader) => reader,
+            Err(error) => {
+                // Kill first: the stdout reader ends only when the
+                // child's end of the pipe is closed.
+                let error = give_up(&mut child, &error);
+                out_reader.join().expect("stdout reader does not panic");
+                return Err(error);
+            }
+        };
         let (status, killed) = wait(&mut child, started, deadline, stop, shared);
         let out = out_reader.join().expect("stdout reader does not panic");
         let err = err_reader.join().expect("stderr reader does not panic");
-        (status, killed, out, err)
-    });
+        Ok((status, killed, out, err))
+    })?;
 
     if out.1 || err.1 {
         return Err(OsError::OutputCapped { cmd });
@@ -165,7 +262,7 @@ fn kill_group(child: &Child) {
 /// raises `over_cap` so the waiting thread kills the child. Read errors
 /// end the read early (the bytes so far are kept). Counts itself in
 /// `readers_done` when finished.
-fn read_capped(pipe: &mut dyn Read, cap: usize, shared: Shared<'_>) -> (Vec<u8>, bool) {
+fn read_capped(pipe: &mut dyn Read, cap: usize, shared: Shared<'_>) -> Captured {
     let mut buf = Vec::new();
     let _ = pipe.take(cap as u64 + 1).read_to_end(&mut buf);
     let capped = buf.len() > cap;

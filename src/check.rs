@@ -382,6 +382,17 @@ fn fseventsd_section(
             section.hints.push(hint);
         }
     }
+    // The identity check (verbose mode) looks at more than the path:
+    // launchd's pid again, the start time and the uid. If it fails,
+    // the watchdog would refuse to restart this process, so the report
+    // must not end in OK.
+    if let Some(Err(reason)) = identity {
+        section.ok = false;
+        section.hints.push(format!(
+            "the identity check failed ({}); the watchdog would not restart this process",
+            shown(reason)
+        ));
+    }
     section.details = launchctl_details(job);
     section
         .details
