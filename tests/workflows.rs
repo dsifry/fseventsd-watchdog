@@ -982,3 +982,125 @@ fn publish_makes_a_draft_from_the_annotated_tag() {
     assert!(run_index(publish, REFETCH) < run_index(publish, "git tag -l"));
     assert!(run_index(publish, "git tag -l") < run_index(publish, "gh release create"));
 }
+
+// ---- docs/RELEASING.md (spec §6 RELEASING list, DC10, decision 14 A) ----
+
+const RELEASING: &str = "docs/RELEASING.md";
+
+fn releasing_text() -> String {
+    text(&root().join(RELEASING))
+}
+
+#[test]
+fn releasing_doc_covers_required_items() {
+    let doc = releasing_text();
+    // Certificates, the notary key, secrets and variables.
+    assert_has(
+        "RELEASING.md (keys)",
+        &doc,
+        &[
+            "Developer ID Application",
+            "Developer ID Installer",
+            ".p12",
+            "Developer role",
+            "App Store Connect",
+            "DEVELOPER_ID_APP_P12_BASE64",
+            "DEVELOPER_ID_APP_P12_PASSWORD",
+            "DEVELOPER_ID_INSTALLER_P12_BASE64",
+            "DEVELOPER_ID_INSTALLER_P12_PASSWORD",
+            "NOTARY_KEY_P8_BASE64",
+            "NOTARY_KEY_ID",
+            "NOTARY_ISSUER_ID",
+            "DEVELOPER_ID_APP_NAME",
+            "DEVELOPER_ID_INSTALLER_NAME",
+            "DEVELOPER_TEAM_ID",
+        ],
+    );
+    // The environment and repository settings.
+    assert_has(
+        "RELEASING.md (settings)",
+        &doc,
+        &[
+            "required reviewer",
+            "v*.*.*",
+            "commit SHA",
+            "immutable releases",
+            "ruleset",
+            "force-push",
+            "fork",
+            "must be public",
+            "GitHub Enterprise",
+            "required status checks",
+            "test (macos-latest)",
+            "test (macos-15)",
+            "test (macos-15-intel)",
+            "`coverage`",
+            "`package`",
+        ],
+    );
+    // The trial run (DC10): verify only.
+    assert_has(
+        "RELEASING.md (trial run)",
+        &doc,
+        &[
+            "-dryrun.1",
+            "git push --delete origin v",
+            "git tag -d v",
+            "Team is not yet configured for notarization",
+            "do not install the trial package",
+            "pkgutil --check-signature",
+            "spctl -a -vv -t install",
+            "xcrun stapler validate",
+            "cancel",
+        ],
+    );
+    // Releasing, redoing, withdrawing, and key lifetimes.
+    assert_has(
+        "RELEASING.md (releasing)",
+        &doc,
+        &[
+            "git tag -a",
+            "draft",
+            "delete the draft",
+            "bump the patch version",
+            "cannot be reused",
+            "Background Items Added",
+            "Login Items",
+            "--check",
+            "withdraw",
+            "expire",
+            "rotate",
+            "revoke",
+        ],
+    );
+    // The page placeholders only (decision F1): no real Team ID shapes
+    // other than the spec's documented example.
+    for line in doc.lines() {
+        assert!(
+            !line.contains("Developer ID Application: ") || line.contains("PLACEHOLDER"),
+            "identity example without placeholders: {line}"
+        );
+    }
+}
+
+#[test]
+fn h3_checklist_is_ordered() {
+    let doc = releasing_text();
+    let order = [
+        "upgrade over the old-path source install",
+        "reinstall the same version",
+        "uninstall package",
+        "fresh install",
+        "sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall",
+        "install again",
+        "approval step",
+        "delete the draft",
+    ];
+    let mut from = 0;
+    for needle in order {
+        let at = doc[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("RELEASING.md lacks {needle:?} after byte {from}"));
+        from += at + needle.len();
+    }
+}
