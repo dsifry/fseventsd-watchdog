@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>fseventsd-watchdog: stop a macOS memory leak from stalling your Mac</title>
+<meta name="description" content="A free, open-source background program for macOS that restarts fseventsd before its memory leak can stall your Mac.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="masthead">
+<h1>fseventsd-watchdog</h1>
+<p class="tagline">A small background program for macOS that restarts <code>fseventsd</code> before a memory leak in it can stall your Mac.</p>
+</header>
+
+<main>
+<section class="lead" aria-labelledby="problem">
+<h2 id="problem">The problem, and the fix</h2>
+<p>Because of a bug in macOS, <code>fseventsd</code>, the service that tells apps when files change, can keep using more memory until your Mac stalls.</p>
+<p>fseventsd-watchdog notices when that starts and restarts <code>fseventsd</code>, which frees the memory at once; macOS starts a fresh copy within seconds.</p>
+
+<figure class="gauge">
+<figcaption>Memory used by <code>fseventsd</code> on the Mac this was written for</figcaption>
+<dl>
+<div class="gauge-row leak">
+<dt>With the leak</dt>
+<dd><span class="bar" aria-hidden="true"></span><span class="amount">37 GB</span></dd>
+</div>
+<div class="gauge-row calm">
+<dt>After a restart</dt>
+<dd><span class="bar" aria-hidden="true"></span><span class="amount">about 4 MB</span></dd>
+</div>
+</dl>
+</figure>
+
+<p class="cta"><a class="download" href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg">Download installer (.pkg, macOS 15 or later)</a></p>
+<p class="facts">Apple silicon and Intel · free and open source (<a href="https://github.com/dsifry/fseventsd-watchdog/blob/main/LICENSE">GPL-3.0</a>)</p>
+<ul class="facts-links">
+<li><a href="https://github.com/dsifry/fseventsd-watchdog">Source code on GitHub</a></li>
+<li><a href="https://github.com/dsifry/fseventsd-watchdog/releases">All releases on GitHub</a> (use this if the download button does not work)</li>
+</ul>
+<p>Not sure you need it? See <a href="#is-this-you">Is this you?</a></p>
+</section>
+
+<section aria-labelledby="is-this-you">
+<h2 id="is-this-you">Is this you?</h2>
+<p>Look at how much memory <code>fseventsd</code> is using:</p>
+<ol>
+<li>Open Activity Monitor (in Applications &gt; Utilities).</li>
+<li>Choose View &gt; All Processes, then click Memory at the top of the window.</li>
+<li>Type <code>fseventsd</code> in the search field at the top right.</li>
+<li>Read its number in the Memory column.</li>
+</ol>
+<p>When the leak hits, you see some of these:</p>
+<ul>
+<li><code>fseventsd</code> uses gigabytes of memory, and the number keeps growing.</li>
+<li>Memory fills up, and &ldquo;Swap Used&rdquo; at the bottom of the Memory tab keeps growing.</li>
+<li><code>fseventsd</code> uses a lot of CPU (click CPU at the top of the window to see it).</li>
+<li>The Mac gets slower and slower until it stalls.</li>
+</ul>
+<p>If <code>fseventsd</code> uses a few MB, you don't need this.</p>
+</section>
+
+<section aria-labelledby="what-it-does">
+<h2 id="what-it-does">What it does, and what it never does</h2>
+<p>It checks once a minute and restarts <code>fseventsd</code> in two cases only:</p>
+<ul>
+<li><strong>The warning.</strong> <code>fseventsd</code> logged <code>event table has grown too large</code>, the message that comes before the leak.</li>
+<li><strong>The size.</strong> <code>fseventsd</code> used more than 1 GiB of memory on two checks in a row.</li>
+</ul>
+<p>It is careful about it:</p>
+<ul>
+<li>It only ever restarts the <code>fseventsd</code> that macOS itself runs.</li>
+<li>It restarts it at most once every 15 minutes.</li>
+<li>It writes every decision to a log file, <code>/var/log/fseventsd-watchdog.log</code>.</li>
+<li>It has no network access and no settings.</li>
+</ul>
+<p>If you installed Hixie's fseventsd watchdog, installing this one replaces only his launchd file, because both use the same launchd name (<code>local.fseventsd-watchdog</code>). His script stops running. His other files are left alone.</p>
+</section>
+
+<section aria-labelledby="trust">
+<h2 id="trust">It runs as root: why you can trust it</h2>
+<p>It runs as root (with full administrator access), because only root can read <code>fseventsd</code>'s memory use and restart it. That is a lot of trust, so here is what backs it.</p>
+<h3>Open source</h3>
+<p>All of the code is public: <a href="https://github.com/dsifry/fseventsd-watchdog">read the source code on GitHub</a>. It is written in Rust and uses one outside library.</p>
+<h3>Signed and notarized</h3>
+<p>The installer is signed with an Apple Developer ID, Team ID <code><span class="team-id">TEAM-ID-PLACEHOLDER</span></code>. The signature shows who made it and that nobody changed it since.</p>
+<p>It is also notarized: Apple's automated service scanned it for known malware before it was released. Notarization is not a review: no one at Apple read the code, and it is not an endorsement.</p>
+<h3>Check your download</h3>
+<p>Open Terminal (in Finder, choose Go &gt; Utilities, then open Terminal) and run:</p>
+<pre><code>pkgutil --check-signature ~/Downloads/fseventsd-watchdog.pkg</code></pre>
+<p>The lines that matter look like this (some lines are left out):</p>
+<pre class="output"><code>   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   ...
+    1. Developer ID Installer: <span class="developer-name">DEVELOPER-NAME-PLACEHOLDER</span> (<span class="team-id">TEAM-ID-PLACEHOLDER</span>)</code></pre>
+<p>If the Team ID in brackets is not <code><span class="team-id">TEAM-ID-PLACEHOLDER</span></code>, do not open the file.</p>
+<h3>Built in the open</h3>
+<p>Each installer is built and signed by GitHub Actions from the public source; each release run's log lists the SHA-256 of the packages it made. See the <a href="https://github.com/dsifry/fseventsd-watchdog/actions/workflows/release.yml">release workflow runs on GitHub</a>. GitHub deletes these logs after its retention period.</p>
+<p>Each release also has a <code>SHA256SUMS</code> file. It checks that your download arrived intact; it does not show who made it (the signature does that). To use it, download <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/SHA256SUMS">SHA256SUMS from the latest release</a> into the same folder as the installer, then run:</p>
+<pre><code>cd ~/Downloads
+shasum -a 256 -c SHA256SUMS --ignore-missing</code></pre>
+<p>It should say <code>fseventsd-watchdog.pkg: OK</code>.</p>
+<h3>What gets installed</h3>
+<ul>
+<li><code>/Library/PrivilegedHelperTools/fseventsd-watchdog</code>: the program.</li>
+<li><code>/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall</code>: a helper that removes it again.</li>
+<li><code>/Library/LaunchDaemons/local.fseventsd-watchdog.plist</code>: tells macOS to start the program at every boot.</li>
+</ul>
+<p>When it runs, the program also writes its log, <code>/var/log/fseventsd-watchdog.log</code>, and keeps a small lock folder, <code>/var/run/fseventsd-watchdog</code>, so that only one copy runs.</p>
+</section>
+
+<section aria-labelledby="what-youll-see">
+<h2 id="what-youll-see">What you'll see when you install</h2>
+<ol>
+<li>Open the downloaded <code>fseventsd-watchdog.pkg</code>. Installer opens and shows a Welcome page and a Read Me.</li>
+<li>Click Continue, then Install. Installer asks for the password of an administrator account on this Mac.</li>
+<li>Installer says the installation was successful. The watchdog is already running.</li>
+</ol>
+<p>macOS then shows a &ldquo;Background Items Added&rdquo; notice naming the developer, <span class="developer-name">DEVELOPER-NAME-PLACEHOLDER</span> (for a person, this is the legal name on the Apple Developer ID). That is the watchdog, and the notice is expected. It may appear again after an upgrade.</p>
+<p>The same item is listed in System Settings &gt; General &gt; Login Items &amp; Extensions. If you turn it off there, the watchdog stops and does not start again. To install again, turn it back on first.</p>
+</section>
+
+<section aria-labelledby="check">
+<h2 id="check">Check that it's working</h2>
+<h3>Without Terminal</h3>
+<p>Open Activity Monitor (in Applications &gt; Utilities), choose View &gt; All Processes, and look for <code>fseventsd-watchdog</code> in the list.</p>
+<h3>With Terminal</h3>
+<p>Open Terminal (in Finder, choose Go &gt; Utilities, then open Terminal) and run:</p>
+<pre><code>sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check</code></pre>
+<p>Terminal asks for your password. The password is not shown while you type it; type it and press Return. The check only reads; it never restarts anything. A healthy result ends with <code>OK</code>, like this:</p>
+<pre class="output"><code>watchdog job: running pid=400 last_exit=0  [OK]
+watchdog log: newest line 0h5m ago  [OK]
+fseventsd:    pid=1234 age=3h25m  [OK]
+footprint:    100 MiB  [OK]
+    searching the log (up to 60 s)...
+warning:      none in the last 10 min  [OK]
+last restart: none in log  [OK]
+OK
+</code></pre>
+<p>If it does not say <code>OK</code>, the last line starts with <code>PROBLEMS:</code>, and each failed check has a <code>hint:</code> line under it that says what to do. The common ones:</p>
+<ul>
+<li><code>turn it on in System Settings → General → Login Items &amp; Extensions, or reinstall</code>: the watchdog is switched off or not running. Turn it on, or open the installer again.</li>
+<li><code>run with sudo</code>: put <code>sudo</code> in front of the command, as shown above.</li>
+</ul>
+<p>Run the check again after a macOS update, and whenever the Mac feels slow.</p>
+</section>
+
+<section aria-labelledby="install-failed">
+<h2 id="install-failed">If the install fails</h2>
+<ol>
+<li>Open System Settings &gt; General &gt; Login Items &amp; Extensions and turn on fseventsd-watchdog if you turned it off. Then open the installer again.</li>
+<li>If it still fails, find the reason: in Installer, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo; in its menu, and type <code>fseventsd-watchdog:</code> in the search box of the log window.</li>
+<li>Fix what that line says, and open the installer again.</li>
+</ol>
+<p>If the failure came after the old copy was stopped, the watchdog stays stopped until you run the installer again.</p>
+</section>
+
+<section aria-labelledby="updating">
+<h2 id="updating">Updating</h2>
+<p>To see which version you have, run this in Terminal (no password needed):</p>
+<pre><code>/Library/PrivilegedHelperTools/fseventsd-watchdog --version</code></pre>
+<p>Compare it with the newest version on the <a href="https://github.com/dsifry/fseventsd-watchdog/releases">releases page on GitHub</a>. To update, <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg">download the latest installer</a> and open it. It upgrades in place. It also replaces a copy you built from the source code, and removes the old copy in <code>/usr/local/libexec</code> if that is safe.</p>
+<p>To hear about new versions, watch the repository's releases on GitHub (Watch &gt; Custom &gt; Releases), or subscribe to the <a href="https://github.com/dsifry/fseventsd-watchdog/releases.atom">releases feed</a> (<code>https://github.com/dsifry/fseventsd-watchdog/releases.atom</code>) in a feed reader.</p>
+</section>
+
+<section aria-labelledby="uninstall">
+<h2 id="uninstall">Uninstall</h2>
+<p>Either <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/Uninstall-fseventsd-watchdog.pkg">download the uninstaller (Uninstall-fseventsd-watchdog.pkg)</a> and open it, or run this in Terminal:</p>
+<pre><code>sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall</code></pre>
+<p>Either way, it stops the watchdog and removes the program, its helper and its launch file. It is safe to run more than once.</p>
+<p>If the uninstaller fails, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo;, search for <code>fseventsd-watchdog:</code>, follow the next step that line gives, then open the uninstaller again.</p>
+<h3>What is kept, and why</h3>
+<ul>
+<li>The log, <code>/var/log/fseventsd-watchdog.log</code>, so you can still see what the watchdog did. Delete it yourself if you no longer want it.</li>
+<li>The lock folder, <code>/var/run/fseventsd-watchdog</code>. If you ever started the watchdog by hand, it may still be running and using this folder; deleting it could let a second copy run. macOS clears it when you restart.</li>
+</ul>
+<h3>Older installs built from source</h3>
+<p>Copies built from the source code before the uninstaller existed do not have the helper above. Use the uninstall package, or run <code>./scripts/uninstall.sh</code> from your copy of the source code.</p>
+<h3>What a restart costs</h3>
+<p>Restarting <code>fseventsd</code> is safe, but not free. Apps that watch for file changes lose their place: Time Machine may do a slower &ldquo;deep scan&rdquo; on its next backup, and editors, build tools and sync apps may look through their folders again. That is small next to a stalled Mac, and it is why the watchdog waits at least 15 minutes between restarts.</p>
+<h3>When to uninstall</h3>
+<p>When Apple ships a fix for the leak in macOS, you no longer need the watchdog. Uninstall it then.</p>
+</section>
+</main>
+
+<footer class="colophon">
+<p>fseventsd-watchdog is free software under the GNU GPL version 3 or later. This project is not affiliated with Apple.</p>
+<p>Read more about the leak:</p>
+<ul>
+<li><a href="https://developer.apple.com/forums/thread/849819">Apple Developer Forums thread 849819, with reports and an Apple engineer's reply</a></li>
+<li><a href="https://github.com/Hixie/contraptions/tree/main/fseventsd-watchdog">Hixie's analysis and watchdog</a></li>
+<li><a href="https://github.com/talkstream/fseventsd-runaway">talkstream's write-up of a runaway fseventsd</a></li>
+</ul>
+</footer>
+</body>
+</html>
