@@ -1,10 +1,21 @@
-//! Static checks of the installer panes and the Distribution templates
-//! (the package build tests are added beside these). Nothing here runs a
-//! script or touches the system.
+//! Checks of the installer panes, the Distribution templates and the
+//! packages `scripts/build-pkg.sh` builds.
+//!
+//! The pane and template checks only read files. The build checks run
+//! `build-pkg.sh` as the user, without a signing identity, into a
+//! per-test folder under the temp dir, and inspect the result with
+//! `pkgutil --expand`/`--expand-full` and `lsbom`. Nothing here installs
+//! or opens a package, or runs a packaged script (S1, S2).
+
+#![cfg(target_os = "macos")]
 
 mod support;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 const PAGE: &str = "https://dsifry.github.io/fseventsd-watchdog/";
 
@@ -210,4 +221,515 @@ fn panes_have_no_placeholders() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// scripts/build-pkg.sh and the packages it builds
+// ---------------------------------------------------------------------
+
+const BUILD_PKG: &str = "scripts/build-pkg.sh";
+const ASSEMBLE: &str = "scripts/assemble.sh";
+const COMMON: &str = "pkg/lib/common.sh";
+const VERSION: &str = "9.8.7";
+const INSTALL_PKG: &str = "fseventsd-watchdog.pkg";
+const UNINSTALL_PKG: &str = "Uninstall-fseventsd-watchdog.pkg";
+const PKG_ID: &str = "io.github.dsifry.fseventsd-watchdog";
+const HELPER_IN_PAYLOAD: &str = "Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall";
+const BINARY_IN_PAYLOAD: &str = "Library/PrivilegedHelperTools/fseventsd-watchdog";
+const PLIST_IN_PAYLOAD: &str = "Library/LaunchDaemons/local.fseventsd-watchdog.plist";
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_fseventsd-watchdog")
+}
+
+/// A per-test folder under the temp dir, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("fsw-pkg-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Scratch(dir.canonicalize().expect("canonical scratch dir"))
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Runs `build-pkg.sh` with `args`, as the user, from the repository
+/// root, with no signing identity.
+fn run_build(args: &[&OsStr]) -> Output {
+    support::assert_not_root();
+    Command::new(support::repo_path(BUILD_PKG))
+        .args(args)
+        .current_dir(support::repo_path(""))
+        .env_clear()
+        .output()
+        .expect("run build-pkg.sh")
+}
+
+fn checked(what: &str, out: Output) -> Output {
+    assert!(
+        out.status.success(),
+        "{what} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn tool(program: &str, args: &[&OsStr]) -> Output {
+    support::assert_not_root();
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run {program}: {e}"));
+    checked(program, out)
+}
+
+/// Both packages, built unsigned and expanded: `x` is the install
+/// package expanded, `y` the uninstall package expanded, `f` the install
+/// package fully expanded (payload unpacked).
+struct Built {
+    scratch: Scratch,
+}
+
+impl Built {
+    fn new(name: &str) -> Self {
+        let scratch = Scratch::new(name);
+        let out_dir = scratch.path("out");
+        checked(
+            "build-pkg.sh",
+            run_build(&[VERSION.as_ref(), binary().as_ref(), out_dir.as_os_str()]),
+        );
+        tool(
+            "/usr/sbin/pkgutil",
+            &[
+                "--expand".as_ref(),
+                out_dir.join(INSTALL_PKG).as_os_str(),
+                scratch.path("x").as_os_str(),
+            ],
+        );
+        tool(
+            "/usr/sbin/pkgutil",
+            &[
+                "--expand".as_ref(),
+                out_dir.join(UNINSTALL_PKG).as_os_str(),
+                scratch.path("y").as_os_str(),
+            ],
+        );
+        tool(
+            "/usr/sbin/pkgutil",
+            &[
+                "--expand-full".as_ref(),
+                out_dir.join(INSTALL_PKG).as_os_str(),
+                scratch.path("f").as_os_str(),
+            ],
+        );
+        Built { scratch }
+    }
+
+    fn x(&self, relative: &str) -> PathBuf {
+        self.scratch.path("x").join(relative)
+    }
+
+    fn y(&self, relative: &str) -> PathBuf {
+        self.scratch.path("y").join(relative)
+    }
+
+    fn f(&self, relative: &str) -> PathBuf {
+        self.scratch.path("f").join(relative)
+    }
+
+    /// `lsbom -p fmug` of the install component, without the local
+    /// AppleDouble `._` entries.
+    fn bom(&self) -> Vec<String> {
+        let out = tool(
+            "/usr/bin/lsbom",
+            &[
+                "-p".as_ref(),
+                "fmug".as_ref(),
+                self.x("component.pkg/Bom").as_os_str(),
+            ],
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf-8 lsbom")
+            .lines()
+            .filter(|line| {
+                let path = line.split('\t').next().unwrap_or("");
+                !last_component(path).starts_with("._")
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+fn last_component(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Every file and folder under `dir`, relative to it and sorted, without
+/// the local AppleDouble `._` entries.
+fn listing(dir: &Path) -> Vec<String> {
+    fn walk(base: &Path, dir: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("entry").path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if name.starts_with("._") {
+                continue;
+            }
+            let relative = path
+                .strip_prefix(base)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned();
+            found.push(relative);
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                walk(base, &path, found);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+fn text_of(path: &Path) -> String {
+    fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn bytes_of(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .permissions()
+        .mode()
+        & 0o7777
+}
+
+/// What `assemble.sh TEMPLATE OUTPUT LAST` writes, built into `scratch`.
+fn assembled(scratch: &Scratch, template: &str, last: &str) -> String {
+    let output = scratch.path("assembled");
+    support::assert_not_root();
+    let out = Command::new(support::repo_path(ASSEMBLE))
+        .arg(support::repo_path(template))
+        .arg(&output)
+        .arg(last)
+        .env_clear()
+        .output()
+        .expect("run assemble.sh");
+    checked("assemble.sh", out);
+    let text = text_of(&output);
+    let _ = fs::remove_file(&output);
+    text
+}
+
+/// True if a code line runs `source` or `.`.
+fn sources_something(text: &str) -> bool {
+    text.lines().any(|line| {
+        let code = support::code_of(line);
+        let first = code.split_whitespace().next().unwrap_or("");
+        first == "source" || first == "."
+    })
+}
+
+/// The value of `name="..."` in the `<pkg-info` tag of a `PackageInfo`.
+fn attribute(text: &str, name: &str) -> String {
+    let tag_start = text.find("<pkg-info ").expect("a <pkg-info tag");
+    let tag = &text[tag_start..];
+    let tag = &tag[..tag.find('>').expect("the tag ends")];
+    let key = format!(" {name}=\"");
+    let start = tag.find(&key).unwrap_or_else(|| panic!("no {name}")) + key.len();
+    let rest = &tag[start..];
+    rest[..rest.find('"').unwrap()].to_owned()
+}
+
+#[test]
+fn install_package_payload_is_exact() {
+    let built = Built::new("payload");
+    let expected = [
+        ".\t40755\t0\t0",
+        "./Library\t40755\t0\t0",
+        "./Library/LaunchDaemons\t40755\t0\t0",
+        "./Library/LaunchDaemons/local.fseventsd-watchdog.plist\t100644\t0\t0",
+        "./Library/PrivilegedHelperTools\t41755\t0\t0",
+        "./Library/PrivilegedHelperTools/fseventsd-watchdog\t100755\t0\t0",
+        "./Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall\t100755\t0\t0",
+    ];
+    assert_eq!(built.bom(), expected);
+}
+
+#[test]
+fn payload_paths_match_common_constants() {
+    let built = Built::new("constants");
+    let common = support::read(COMMON);
+    let paths: Vec<String> = built
+        .bom()
+        .iter()
+        .map(|line| line.split('\t').next().unwrap().to_owned())
+        .collect();
+    for name in ["BIN_DST", "HELPER_DST", "PLIST_DST"] {
+        let path = format!(".{}", support::constant(&common, name));
+        assert!(
+            paths.contains(&path),
+            "{path} ({name}) is not in the payload"
+        );
+    }
+    let id = support::constant(&common, "PKG_ID");
+    assert_eq!(id, PKG_ID);
+    assert_eq!(support::constant(&support::read(BUILD_PKG), "PKG_ID"), id);
+    let info = text_of(&built.x("component.pkg/PackageInfo"));
+    assert_eq!(attribute(&info, "identifier"), id);
+    let info = text_of(&built.y("uninstall-component.pkg/PackageInfo"));
+    assert_eq!(attribute(&info, "identifier"), format!("{id}.uninstall"));
+}
+
+#[test]
+fn packaged_scripts_are_present_executable_and_self_contained() {
+    let built = Built::new("scripts");
+    let scratch = Scratch::new("scripts-assembled");
+    let common = support::read(COMMON);
+    let (_, common_rest) = common.split_once('\n').expect("common.sh has lines");
+
+    assert_eq!(
+        listing(&built.x("component.pkg/Scripts")),
+        ["postinstall", "preinstall"]
+    );
+    for (name, template) in [
+        ("preinstall", "pkg/preinstall.sh"),
+        ("postinstall", "pkg/postinstall.sh"),
+    ] {
+        let path = built.x(&format!("component.pkg/Scripts/{name}"));
+        assert_eq!(mode_of(&path), 0o755, "{name} mode");
+        let text = text_of(&path);
+        assert!(!sources_something(&text), "{name} loads a file");
+        assert!(
+            text.contains(common_rest),
+            "{name} lacks common.sh verbatim"
+        );
+        assert_eq!(text, assembled(&scratch, template, "main \"$3\""), "{name}");
+    }
+
+    let postinstall = built.y("uninstall-component.pkg/Scripts/postinstall");
+    assert_eq!(mode_of(&postinstall), 0o755, "uninstall postinstall mode");
+    let text = text_of(&postinstall);
+    assert!(text.ends_with("main --package \"$3\"\n"));
+    assert!(!sources_something(&text));
+    let terminal = assembled(&scratch, "pkg/uninstall-helper.sh", "main \"$@\"");
+    assert_eq!(
+        text.strip_suffix("main --package \"$3\"\n"),
+        terminal.strip_suffix("main \"$@\"\n"),
+        "the uninstall postinstall is the helper with the package last line"
+    );
+
+    assert_eq!(
+        listing(&built.y("uninstall-component.pkg")),
+        ["PackageInfo", "Scripts", "Scripts/postinstall"]
+    );
+    assert!(!built.y("uninstall-component.pkg/Bom").exists());
+    assert!(!built.y("uninstall-component.pkg/Payload").exists());
+}
+
+#[test]
+fn packaged_helper_equals_installed_form() {
+    let built = Built::new("helper");
+    let scratch = Scratch::new("helper-assembled");
+    let payload = built.f(&format!("component.pkg/Payload/{HELPER_IN_PAYLOAD}"));
+    assert_eq!(
+        text_of(&payload),
+        assembled(&scratch, "pkg/uninstall-helper.sh", "main \"$@\"")
+    );
+}
+
+#[test]
+fn distributions_in_built_packages() {
+    let built = Built::new("distribution");
+    let install = text_of(&built.x("Distribution"));
+    let uninstall = text_of(&built.y("Distribution"));
+    let shared = [
+        "min=\"15.0\"",
+        "hostArchitectures=\"arm64,x86_64\"",
+        "<domains enable_localSystem=\"true\" enable_anywhere=\"false\" enable_currentUserHome=\"false\"/>",
+    ];
+    assert_has("install Distribution", &install, &shared);
+    assert_has("uninstall Distribution", &uninstall, &shared);
+    assert_has(
+        "install Distribution",
+        &install,
+        &["<title>fseventsd-watchdog 9.8.7</title>"],
+    );
+    assert_has(
+        "uninstall Distribution",
+        &uninstall,
+        &["<title>Uninstall fseventsd-watchdog</title>"],
+    );
+    assert!(!install.contains("<license"));
+    assert!(!uninstall.contains("<license"));
+
+    let info = text_of(&built.x("component.pkg/PackageInfo"));
+    assert_eq!(attribute(&info, "version"), VERSION);
+    assert_eq!(attribute(&info, "identifier"), PKG_ID);
+    let info = text_of(&built.y("uninstall-component.pkg/PackageInfo"));
+    assert_eq!(attribute(&info, "version"), VERSION);
+    assert_eq!(
+        attribute(&info, "identifier"),
+        format!("{PKG_ID}.uninstall")
+    );
+}
+
+#[test]
+fn dist_is_the_ignored_default_output() {
+    assert!(
+        read(".gitignore").lines().any(|line| line == "dist/"),
+        ".gitignore lacks the line dist/"
+    );
+    let script = read(BUILD_PKG);
+    assert_eq!(
+        script
+            .lines()
+            .filter(|line| *line == "out_dir=\"${3:-dist}\"")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn built_distributions_have_no_version_placeholder() {
+    let built = Built::new("placeholder");
+    assert!(!text_of(&built.x("Distribution")).contains("@VERSION@"));
+    assert!(!text_of(&built.y("Distribution")).contains("@VERSION@"));
+}
+
+#[test]
+fn payload_files_are_the_inputs() {
+    let built = Built::new("inputs");
+    assert_eq!(
+        bytes_of(&built.f(&format!("component.pkg/Payload/{PLIST_IN_PAYLOAD}"))),
+        bytes_of(&support::repo_path(
+            "launchd/local.fseventsd-watchdog.plist"
+        ))
+    );
+    assert_eq!(
+        bytes_of(&built.f(&format!("component.pkg/Payload/{BINARY_IN_PAYLOAD}"))),
+        bytes_of(Path::new(binary()))
+    );
+}
+
+#[test]
+fn build_pkg_rejects_bad_arguments() {
+    let scratch = Scratch::new("bad-arguments");
+    let link = scratch.path("link");
+    std::os::unix::fs::symlink(binary(), &link).expect("symlink");
+    let missing = scratch.path("missing");
+    let cases: [(&str, &OsStr); 3] = [
+        ("1.2", binary().as_ref()),
+        (VERSION, missing.as_os_str()),
+        (VERSION, link.as_os_str()),
+    ];
+    for (i, (version, input)) in cases.iter().enumerate() {
+        let out_dir = scratch.path(&format!("out-{i}"));
+        let out = run_build(&[version.as_ref(), input, out_dir.as_os_str()]);
+        assert!(!out.status.success(), "case {i} was accepted");
+        let pkgs = fs::read_dir(&out_dir)
+            .map(|entries| {
+                entries
+                    .filter(|e| {
+                        e.as_ref()
+                            .unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|x| x == "pkg")
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(pkgs, 0, "case {i} left a package");
+    }
+}
+
+/// Tools `build-pkg.sh` may call only by absolute path.
+const BUILD_TOOLS: &[&str] = &["pkgbuild", "productbuild", "pkgutil", "sed", "mktemp"];
+
+#[test]
+fn build_pkg_is_strict_and_never_signs_the_binary_or_installs() {
+    let text = read(BUILD_PKG);
+    assert!(text.starts_with("#!/bin/bash\n"));
+    let mode = mode_of(&support::repo_path(BUILD_PKG));
+    assert!(mode & 0o100 != 0, "build-pkg.sh is executable");
+    let first_code = text
+        .lines()
+        .position(|line| !support::code_of(line).trim().is_empty())
+        .expect("script has code")
+        + 1;
+    assert_eq!(support::only_line(&text, "set -euo pipefail"), first_code);
+    assert!(!sources_something(&text));
+
+    for (i, line) in text.lines().enumerate() {
+        let code = support::code_of(line);
+        for token in code.split(|c: char| c.is_whitespace() || "();|&!{}<>".contains(c)) {
+            assert!(
+                !support::SYSTEM_TOOLS.contains(&token) && !BUILD_TOOLS.contains(&token),
+                "{BUILD_PKG}:{}: `{token}` must be called by absolute path",
+                i + 1
+            );
+            for banned in ["codesign", "installer", "sudo", "launchctl", "eval", "curl"] {
+                assert!(
+                    !token.ends_with(banned),
+                    "{BUILD_PKG}:{}: `{token}` is not allowed",
+                    i + 1
+                );
+            }
+        }
+    }
+
+    // It refuses to run as root, before it reads or writes anything.
+    let refusal = support::only_line(&text, "if [ \"${EUID}\" -eq 0 ]; then");
+    let first_tool = text
+        .lines()
+        .position(|line| support::code_of(line).contains("/usr/bin/"))
+        .expect("uses tools")
+        + 1;
+    assert!(refusal < first_tool);
+
+    // The pinned tool calls.
+    for needle in [
+        "/usr/bin/pkgbuild --root",
+        "--ownership recommended",
+        "--install-location /",
+        "--identifier \"${PKG_ID}\"",
+        "/usr/bin/pkgbuild --nopayload",
+        "--identifier \"${PKG_ID}.uninstall\"",
+        "/usr/bin/sed \"s/@VERSION@/${version}/g\"",
+        "/usr/bin/productbuild",
+        "--sign \"${identity}\" --timestamp",
+        "/usr/bin/mktemp -d",
+    ] {
+        assert!(text.contains(needle), "build-pkg.sh lacks {needle:?}");
+    }
+
+    // With an identity, the chain warning fails the build.
+    let warning = support::only_line(&text, "unable to build chain to self-signed root");
+    let line = text.lines().nth(warning - 1).unwrap();
+    assert!(
+        support::code_of(line).contains("/usr/bin/grep"),
+        "the chain warning is matched by grep: {line}"
+    );
+}
+
+#[test]
+fn build_pkg_passes_shellcheck() {
+    support::shellcheck(&[BUILD_PKG]);
 }

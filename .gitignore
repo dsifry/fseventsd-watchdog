@@ -29,3 +29,6 @@ lcov.info
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Built packages (scripts/build-pkg.sh)
+dist/
