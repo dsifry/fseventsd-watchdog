@@ -83,9 +83,26 @@ binary) and **Developer ID Installer** (signs the packages). For each one:
    disk**, and save the `.certSigningRequest` file.
 2. At <https://developer.apple.com/account/resources/certificates/list>,
    click **+**, choose **Developer ID Application** (the second time,
-   **Developer ID Installer**), choose the current profile type, upload
-   the request, and download the `.cer` file.
+   **Developer ID Installer**). When Apple asks for the Developer ID
+   Certificate Intermediary, choose
+   **G2 Sub-CA (Xcode 11.4.1 or later)**. Any other choice may issue the certificate from the older
+   intermediary, which expires on 2027-02-01; after that date, packages
+   signed with a certificate from it no longer install. Upload the
+   request and download the `.cer` file.
 3. Double-click the `.cer` file to add it to your login keychain.
+4. Check that each certificate was issued by the G2 intermediary:
+
+   ```sh
+   security find-certificate -a -c "Developer ID Application" -p | openssl x509 -noout -issuer -enddate
+   security find-certificate -a -c "Developer ID Installer" -p | openssl x509 -noout -issuer -enddate
+   ```
+
+   The issuer must name G2 (`CN=Developer ID Certification Authority`
+   with `OU=G2`). In Keychain Access, the certificate's **Issued by** line
+   shows the same. (`openssl x509` reads the first certificate of the
+   list; if you have several, check the new one in Keychain Access.) If
+   the issuer does not name G2, create the certificate again and choose
+   G2 Sub-CA.
 
 Check that both identities are present, with their private keys:
 
@@ -198,10 +215,12 @@ Leave it unset until the first release is published.)
 
 ### 3.4 Turn on immutable releases
 
-**Settings → General → Releases:** turn on **immutable releases** (release
-immutability). Once a release is published, its files cannot be swapped,
-and its tag cannot be moved, deleted or reused, even if the release is
-deleted later. Drafts stay editable until you publish them.
+**Settings → General → Releases:** tick **Enable release immutability**,
+so the repository has immutable releases. Once a release is published,
+its files cannot be swapped, and its tag cannot be moved or reused (and
+cannot be deleted while the release exists). Even after the release is
+deleted, its tag cannot be reused. Drafts stay editable until you
+publish them.
 
 ### 3.5 Add a tag ruleset
 
@@ -209,7 +228,9 @@ So that only admins can create, move or delete release tags:
 
 1. **Settings → Rules → Rulesets → New ruleset → New tag ruleset.**
 2. Name `release tags`, **Enforcement status: Active**.
-3. **Bypass list:** add **Repository admin**.
+3. **Bypass list:** add **Repository admin** with bypass mode
+   **Always** (not "For pull requests only"; otherwise your own tag
+   pushes and the `git push --delete` steps below are blocked).
 4. **Target tags → Add target → Include by pattern:** `v*`.
 5. Tick **Restrict creations**, **Restrict updates** and **Restrict
    deletions**. Also tick **Block force pushes**.
@@ -278,10 +299,18 @@ is the upgrade test of the draft release (part 6).
    ```
 
 3. Open **Actions → Release** and the run for `v0.2.0-dryrun.1`. When
-   `build` has passed, `sign` waits for review. Click **Review
-   deployments**. Before approving, check that the commit SHA the run
-   shows is the one `git rev-parse` printed in step 2. If it differs,
-   reject the run and find out why. Otherwise tick `release` and approve.
+   `build` has passed, `sign` waits for review. Before approving, check
+   that the run's commit SHA is the one `git rev-parse` printed in step 2.
+   The run page shows a short SHA; compare the full one with:
+
+   ```sh
+   gh run list --workflow release.yml --limit 3      # note the run ID
+   gh run view <run ID> --json headSha
+   ```
+
+   If it differs, reject the run and find out why. Otherwise click
+   **Review deployments**, tick `release`, and click **Approve and
+   deploy**.
 
 4. Wait for `sign` to finish. Its last step prints "Trial run passed:
    signed and notarized; no release created; delete the tag (see
@@ -344,7 +373,11 @@ come from the workflow:
 | `… is not on main; tag only commits on main` | Delete the tag; tag a commit on `main`. |
 | `CI on main has not passed for …` | Wait until CI on `main` is green for that commit, then **Re-run all jobs** on the Release run (`gh run rerun <run ID>`). |
 | `tag … is not annotated` | Delete the tag; create it with `git tag -a`. |
-| `notarization of … ended with status …` | The step printed Apple's notarization log (`notarytool log`) right above this line. Fix what it names. "Team is not yet configured for notarization" means Apple has not finished setting up a new team: wait, or contact Apple Developer Support, then try again. |
+| `notarization of … ended with status …` | The step printed Apple's notarization log (`notarytool log`) right above this line. Fix what it names. "Team is not yet configured for notarization" means the team is not yet set up for notarization; waiting alone often does not fix it. Contact Apple Developer Programs Support (Development and Technical), then try again after they confirm. |
+| `the universal binary has architectures: …` | The build did not produce both `arm64` and `x86_64`; check `rust-toolchain.toml` lists both targets. |
+| `tag … no longer points at …` | The tag was moved after the push. Delete it and tag the intended commit again. |
+| `tag … has an empty message; it is the release notes` | Delete the draft if one exists and the tag; create the tag again with `git tag -a` and a message. |
+| `the package contains AppleDouble ._ entries` | The package build picked up `._` files; fix `scripts/build-pkg.sh` or its inputs by pull request. |
 | `the signed binary lacks the hardened runtime flag` | The App identity or `codesign` step is wrong; check `DEVELOPER_ID_APP_NAME`. |
 | `… is not signed by team …` | `DEVELOPER_TEAM_ID` or `DEVELOPER_ID_INSTALLER_NAME` is wrong. |
 | `the DEVELOPER_TEAM_ID variable must be the ten-character Team ID` | Fix the variable (3.3). |
@@ -386,8 +419,10 @@ by pull request and wait for CI on `main` first.
    ```
 
 5. **Approve the run.** In **Actions → Release**, open the run for
-   `v0.2.0`, click **Review deployments**, check that the commit SHA it
-   shows is the one you tagged, and approve `release`.
+   `v0.2.0`, check the full commit SHA with
+   `gh run view <run ID> --json headSha` against the one you tagged (the
+   page shows only a short SHA), then click **Review deployments**, tick
+   `release`, and click **Approve and deploy**.
 
 6. **Wait for the draft.** `publish` creates a **draft** release named
    `fseventsd-watchdog 0.2.0` with `fseventsd-watchdog.pkg`,
@@ -469,7 +504,7 @@ double-clicking the packages, as a user would. Work through these steps
 6. **Step 6: install again.** Open `fseventsd-watchdog.pkg` and install. `--check`
    prints `OK`. The Mac now has the release installed.
 
-7. **Step 7: approval check (DA-8).** was any approval step needed beyond the
+7. **Step 7: approval check (DA-8).** Was any approval step needed beyond the
    "Background Items Added" notice (for example, turning the item on in
    Login Items before it ran)? If yes, **do not publish**. A published
    release is immutable, so fix it while it is still a draft: delete the
@@ -543,13 +578,13 @@ page's download button) falls back to the previous good release:
 Then publish a fixed patch release (part 8.2). Keep in mind:
 
 - Packages that people already downloaded stay signed and notarized, so
-  they stay installable. Withdrawing only stops new downloads from the
+  they stay installable (until the Installer certificate expires, 10.1). Withdrawing only stops new downloads from the
   release page.
 - The installer has no version gate, so users who installed the bad
   version can install the previous good release or the fixed one over it.
-- Only revoking the certificate (part 10.3) stops already-downloaded
-  packages from passing Gatekeeper, and it affects every package signed
-  with that certificate.
+- Do not revoke a certificate to withdraw one release: revocation
+  (part 10.3) affects everything signed with that certificate, including
+  the watchdog already installed on users' Macs.
 
 ---
 
@@ -557,18 +592,28 @@ Then publish a fixed patch release (part 8.2). Keep in mind:
 
 ### 10.1 When things expire
 
-- **Developer ID certificates** expire five years after they are
-  created. Check the dates:
+- **Developer ID certificates** (G2) are valid for one year and must be
+  renewed every year. Check the dates (`-a` lists every match; after a
+  renewal you have more than one of each, so also check in Keychain
+  Access which is newest):
 
   ```sh
-  security find-certificate -c "Developer ID Application" -p | openssl x509 -noout -subject -enddate
-  security find-certificate -c "Developer ID Installer" -p | openssl x509 -noout -subject -enddate
+  security find-certificate -a -c "Developer ID Application" -p | openssl x509 -noout -subject -enddate
+  security find-certificate -a -c "Developer ID Installer" -p | openssl x509 -noout -subject -enddate
   ```
 
-  Put a reminder in your calendar two months before. Packages already
-  released were signed with a secure timestamp and notarized, so they
-  stay valid after the certificate expires; only new releases need the
-  new certificate.
+  - The **binary** keeps running after the Application certificate
+    expires, because it was signed with a secure timestamp.
+  - **Installer packages** are different: Apple says a package signed
+    with an expired Developer ID Installer certificate must be re-signed
+    to install. Releases are immutable, so the old release's package
+    cannot be re-signed in place. Before the Installer certificate
+    expires, renew both certificates, replace the secrets (10.2), and cut
+    a patch release signed with the new certificate, so the latest
+    download keeps installing.
+  - Set a calendar reminder now, two months before each certificate's
+    end date, for: renew both certificates, update the secrets, run a
+    trial, cut a patch release.
 - **The App Store Connect API key** does not expire, but rotate it
   anyway when someone who saw it leaves, or every year or two.
 - **Your Apple Developer Program membership** renews yearly. If it lapses,
@@ -604,13 +649,21 @@ was exposed in a log):
    affect any released package. Create a new one and replace the three
    notary secrets (10.2).
 2. **Developer ID certificate:** a leaked Developer ID key lets someone
-   sign malware in your name. Revoke the certificate at
-   <https://developer.apple.com/account/resources/certificates/list>
-   (select it, **Revoke**) and contact Apple Developer Support about the
-   compromise. Revoking can make packages that were signed with that
-   certificate fail Gatekeeper, including your own released ones; create
-   new certificates (2.2, 2.3), replace the secrets (3.2, 3.3), run a
-   trial, and cut a new patch release so users have a good package.
+   sign malware in your name. Developer ID certificates cannot be revoked
+   in the developer account; you ask Apple by email at
+   product-security@apple.com. Know the effect first: any Developer ID
+   software signed with a revoked certificate can no longer be installed,
+   and no longer launches if it is already installed. Revoking the
+   Application certificate may therefore stop the installed watchdog on
+   every user's Mac. Do it in this order:
+   1. Rotate: create new certificates (2.2, 2.3), replace the secrets
+      (3.2, 3.3) and run a trial (part 4).
+   2. Cut a new patch release signed with the new certificates (part 5)
+      and publish it.
+   3. Request revocation of the leaked certificate from
+      product-security@apple.com.
+   4. Tell users (release notes, README and page) to install the new
+      release, because the old one will stop working.
 3. **GitHub:** replace the leaked secrets in the `release` environment
    (3.2), review recent runs under **Actions** and the environment's
    deployment history for runs you did not approve, and check the tag

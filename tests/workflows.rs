@@ -1073,11 +1073,44 @@ fn releasing_doc_covers_required_items() {
             "revoke",
         ],
     );
+    // Apple and GitHub facts (fix round 1): G2 intermediary, yearly
+    // renewal, revocation by email, exact settings labels.
+    assert_has(
+        "RELEASING.md (Apple and GitHub facts)",
+        &doc,
+        &[
+            "G2 Sub-CA (Xcode 11.4.1 or later)",
+            "2027-02-01",
+            "openssl x509 -noout -issuer",
+            "one year",
+            "re-signed",
+            "calendar reminder",
+            "product-security@apple.com",
+            "can no longer be installed",
+            "Enable release immutability",
+            "cannot be moved or reused",
+            "Apple Developer Programs Support",
+            "gh run view",
+            "--json headSha",
+            "Approve and deploy",
+            "Always",
+            "security find-certificate -a",
+            "the universal binary has architectures",
+            "no longer points at",
+            "has an empty message",
+            "AppleDouble ._ entries",
+        ],
+    );
+    for stale in ["five years", "stay valid after the certificate expires"] {
+        assert!(!doc.contains(stale), "RELEASING.md still says {stale:?}");
+    }
     // The page placeholders only (decision F1): no real Team ID shapes
     // other than the spec's documented example.
     for line in doc.lines() {
         assert!(
-            !line.contains("Developer ID Application: ") || line.contains("PLACEHOLDER"),
+            !(line.contains("Developer ID Application: ")
+                || line.contains("Developer ID Installer: "))
+                || line.contains("PLACEHOLDER"),
             "identity example without placeholders: {line}"
         );
     }
