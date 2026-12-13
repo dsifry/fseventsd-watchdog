@@ -17,6 +17,7 @@ fn root() -> PathBuf {
 
 const CI: &str = ".github/workflows/ci.yml";
 const RELEASE: &str = ".github/workflows/release.yml";
+const PAGES: &str = ".github/workflows/pages.yml";
 
 fn text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -1699,4 +1700,48 @@ fn h3_checklist_is_ordered() {
             .unwrap_or_else(|| panic!("RELEASING.md lacks {needle:?} after byte {from}"));
         from += at + needle.len();
     }
+}
+
+/// The project page (§8): deployable by hand, and on a push to main that
+/// touches `site/` only once the repository variable `PAGES_ENABLED` is
+/// `true` (note N4).
+#[test]
+fn pages_workflow_is_dispatch_or_gated() {
+    let wf = load(&root().join(PAGES));
+    assert_eq!(mapping_keys(&wf["on"]), ["workflow_dispatch", "push"]);
+    assert_eq!(mapping_keys(&wf["on"]["push"]), ["branches", "paths"]);
+    assert_eq!(wf["on"]["push"]["branches"], Yaml::Array(vec![s("main")]));
+    assert_eq!(wf["on"]["push"]["paths"], Yaml::Array(vec![s("site/**")]));
+    assert_eq!(wf["permissions"].as_hash().expect("mapping").len(), 0);
+
+    let all = jobs(&wf);
+    assert_eq!(all.len(), 1);
+    let (name, job) = &all[0];
+    assert_eq!(name, "deploy");
+    assert_eq!(
+        job["if"],
+        s("github.event_name == 'workflow_dispatch' || vars.PAGES_ENABLED == 'true'")
+    );
+    assert_eq!(
+        mapping_keys(&job["permissions"]),
+        ["pages", "id-token", "contents"]
+    );
+    assert_eq!(job["permissions"]["pages"], s("write"));
+    assert_eq!(job["permissions"]["id-token"], s("write"));
+    assert_eq!(job["permissions"]["contents"], s("read"));
+    assert_eq!(job["environment"], s("github-pages"));
+
+    let used: Vec<&str> = steps(job)
+        .iter()
+        .map(|st| st["uses"].as_str().expect("every step is an action"))
+        .collect();
+    assert_eq!(used.len(), 3);
+    assert!(used[0].starts_with("actions/checkout@"));
+    assert!(used[1].starts_with("actions/upload-pages-artifact@"));
+    assert!(used[2].starts_with("actions/deploy-pages@"));
+    assert_eq!(
+        steps(job)[0]["with"]["persist-credentials"],
+        Yaml::Boolean(false)
+    );
+    assert_eq!(steps(job)[1]["with"]["path"], s("site"));
 }
