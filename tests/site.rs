@@ -223,7 +223,7 @@ const REFUSALS: &[(&str, &str)] = &[
     ("is writable by its group or by everyone", "sudo chmod go-w"),
     (
         "has an access-control entry that allows other users in",
-        "sudo chmod -N",
+        "sudo chmod -a# N FOLDER",
     ),
 ];
 
@@ -241,6 +241,12 @@ fn unsafe_folder_guidance() {
         assert!(part.contains(message), "the page quotes: {message}");
         assert!(part.contains(fix), "{fix}");
     }
+    // Only the entry that allows is removed: `chmod -N` would also drop
+    // the stock "group:everyone deny delete" entry macOS puts on
+    // /Library, and the refusal only fires on " allow " entries.
+    assert!(part.contains("ls -led FOLDER"), "list the numbered entries");
+    assert!(part.contains("allow"));
+    assert!(!part.contains("chmod -N"), "never remove every entry");
     assert!(part.contains(&format!("{REPO}/issues")));
     assert!(part.contains("not one you recognise"));
     assert!(part.contains("run the installer again"));

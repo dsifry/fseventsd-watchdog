@@ -164,7 +164,7 @@ OK
 <ul>
 <li><code>is not owned by root</code>: the folder belongs to another user. Run <code>sudo chown root:wheel FOLDER</code></li>
 <li><code>is writable by its group or by everyone</code>: other users may change it. Run <code>sudo chmod go-w FOLDER</code></li>
-<li><code>has an access-control entry that allows other users in</code>: an extra permission rule lets other users change it. Run <code>sudo chmod -N FOLDER</code></li>
+<li><code>has an access-control entry that allows other users in</code>: an extra permission rule lets other users change it. Run <code>ls -led FOLDER</code> to list the folder's rules, each with a number in front of it. Find the rule that says <code>allow</code> and run <code>sudo chmod -a# N FOLDER</code>, with that rule's number in place of <code>N</code>. Leave the other rules alone: <code>group:everyone deny delete</code>, for example, is one macOS puts there itself. If more than one rule says <code>allow</code>, remove them one at a time and run <code>ls -led FOLDER</code> again before each, because the numbers change.</li>
 </ul>
 <p>Any other message about a folder (for example, that it is not a plain directory): do not change it; open an issue and paste the line.</p>
 <p>Then run the installer again. If the uninstaller stopped, run the uninstaller again.</p>
