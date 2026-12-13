@@ -149,10 +149,29 @@ jobs:
     needs: build
     if: needs.build.outputs.kind == 'release' || needs.build.outputs.kind == 'trial'
     runs-on: macos-26
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: read
     steps:
+      # First, before anything is built or signed: an unset identity
+      # variable must not reach codesign or build-pkg.sh (which would
+      # build unsigned packages). Shell builtins only (tests/workflows.rs
+      # runs this step).
+      - name: Signing identity names
+        env:
+          DEVELOPER_ID_APP_NAME: ${{ vars.DEVELOPER_ID_APP_NAME }}
+          DEVELOPER_ID_INSTALLER_NAME: ${{ vars.DEVELOPER_ID_INSTALLER_NAME }}
+        run: |
+          if [ -z "$DEVELOPER_ID_APP_NAME" ]; then
+            echo "fseventsd-watchdog: the DEVELOPER_ID_APP_NAME variable is empty; set it in the release environment (see docs/RELEASING.md)" >&2
+            exit 1
+          fi
+          if [ -z "$DEVELOPER_ID_INSTALLER_NAME" ]; then
+            echo "fseventsd-watchdog: the DEVELOPER_ID_INSTALLER_NAME variable is empty; set it in the release environment (see docs/RELEASING.md)" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -190,6 +209,9 @@ jobs:
             -P "$DEVELOPER_ID_APP_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
           security import "$RUNNER_TEMP/installer.p12" -k "$RUNNER_TEMP/signing.keychain-db" -f pkcs12 \
             -P "$DEVELOPER_ID_INSTALLER_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/productbuild
+          # The identities are in the keychain now; the notary key stays
+          # until notarization.
+          rm -f "$RUNNER_TEMP/app.p12" "$RUNNER_TEMP/installer.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" \
             "$RUNNER_TEMP/signing.keychain-db" > /dev/null
 
@@ -297,8 +319,10 @@ jobs:
             exit 1
           fi
           # The uninstall component has no payload, so it has no Bom.
-          test ! -e "$y/uninstall-component.pkg/Bom"
-          test ! -e "$y/uninstall-component.pkg/Payload"
+          if [ -e "$y/uninstall-component.pkg/Bom" ] || [ -e "$y/uninstall-component.pkg/Payload" ]; then
+            echo "fseventsd-watchdog: the uninstall package has a payload; it must have none" >&2
+            exit 1
+          fi
 
           # Compare these with SHA256SUMS on the release.
           cd "$RUNNER_TEMP/dist"

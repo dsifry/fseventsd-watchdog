@@ -108,10 +108,12 @@ fn install_conclusion_pane_covers_spec() {
             "sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check",
             "OK",
             "Uninstall-fseventsd-watchdog.pkg",
+            "(from the same release page)",
             "sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall",
             "#check",
         ],
     );
+    assert!(!text.contains("same download"), "stale wording");
 }
 
 #[test]
@@ -658,6 +660,27 @@ fn build_pkg_rejects_bad_arguments() {
             .unwrap_or(0);
         assert_eq!(pkgs, 0, "case {i} left a package");
     }
+}
+
+#[test]
+fn build_pkg_rejects_an_empty_installer_identity() {
+    // Four arguments with an empty fourth (an unset
+    // DEVELOPER_ID_INSTALLER_NAME in the release workflow) must not
+    // silently build unsigned packages.
+    let scratch = Scratch::new("empty-identity");
+    let out_dir = scratch.path("out");
+    let out = run_build(&[
+        VERSION.as_ref(),
+        binary().as_ref(),
+        out_dir.as_os_str(),
+        "".as_ref(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "build-pkg.sh: INSTALLER_IDENTITY is empty; give a Developer ID Installer identity name, or leave the argument out to build unsigned packages\n"
+    );
+    assert!(!out_dir.exists(), "an output folder was made");
 }
 
 /// Tools `build-pkg.sh` may call only by absolute path.

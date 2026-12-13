@@ -15,7 +15,8 @@
 # build fails if productbuild warns that it was unable to build the
 # certificate chain to a self-signed root (a package signed after that
 # warning has been rejected by macOS after notarization). Without it,
-# the packages are unsigned, which is what the tests build.
+# the packages are unsigned, which is what the tests build. An empty
+# INSTALLER_IDENTITY is an error, not a request for unsigned packages.
 #
 # Run it as yourself. It only reads the repository and BINARY, works in
 # a temporary folder that it removes, and writes the two packages. It
@@ -34,6 +35,11 @@ if [ "${EUID}" -eq 0 ]; then
 fi
 if [ "$#" -lt 2 ] || [ "$#" -gt 4 ]; then
   die "usage: scripts/build-pkg.sh VERSION BINARY [OUTDIR] [INSTALLER_IDENTITY]"
+fi
+# An empty fourth argument is an unset identity variable, not a request
+# for unsigned packages.
+if [ "$#" -eq 4 ] && [ -z "${4}" ]; then
+  die "INSTALLER_IDENTITY is empty; give a Developer ID Installer identity name, or leave the argument out to build unsigned packages"
 fi
 
 # The install package's identifier; it must equal PKG_ID in

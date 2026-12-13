@@ -85,10 +85,11 @@ binary) and **Developer ID Installer** (signs the packages). For each one:
    click **+**, choose **Developer ID Application** (the second time,
    **Developer ID Installer**). When Apple asks for the Developer ID
    Certificate Intermediary, choose
-   **G2 Sub-CA (Xcode 11.4.1 or later)**. Any other choice may issue the certificate from the older
-   intermediary, which expires on 2027-02-01; after that date, packages
-   signed with a certificate from it no longer install. Upload the
-   request and download the `.cer` file.
+   **G2 Sub-CA (Xcode 11.4.1 or later)**. Any other choice may issue
+   the certificate from the older intermediary, which expires on
+   2027-02-01; after that date, packages signed with a certificate from
+   it no longer install. Upload the request and download the `.cer`
+   file.
 3. Double-click the `.cer` file to add it to your login keychain.
 4. Check that each certificate was issued by the G2 intermediary:
 
@@ -97,12 +98,22 @@ binary) and **Developer ID Installer** (signs the packages). For each one:
    security find-certificate -a -c "Developer ID Installer" -p | openssl x509 -noout -issuer -enddate
    ```
 
-   The issuer must name G2 (`CN=Developer ID Certification Authority`
-   with `OU=G2`). In Keychain Access, the certificate's **Issued by** line
-   shows the same. (`openssl x509` reads the first certificate of the
-   list; if you have several, check the new one in Keychain Access.) If
-   the issuer does not name G2, create the certificate again and choose
-   G2 Sub-CA.
+   The issuer must be the G2 intermediary:
+   `CN=Developer ID Certification Authority` with `OU=G2`. An issuer
+   with `OU=Apple Certification Authority` is the old intermediary:
+   create the certificate again and choose G2 Sub-CA. (`openssl x509`
+   reads the first certificate of the list; if you have several, check
+   the new one in Keychain Access.)
+
+   In Keychain Access, the **Issued by** line shows only the common
+   name, which is the same for both intermediaries. Double-click your
+   new Developer ID Application (or Installer) certificate, expand
+   **Issuer Name**, and read **Organizational Unit**: `G2` is current;
+   `Apple Certification Authority` is the old intermediary, so replace
+   the certificate. Do not read it from the **Developer ID
+   Certification Authority** entry itself: its Issuer Name is Apple's
+   root, whose Organizational Unit is also `Apple Certification
+   Authority`, whichever intermediary it is.
 
 Check that both identities are present, with their private keys:
 
@@ -312,7 +323,7 @@ is the upgrade test of the draft release (part 6).
    **Review deployments**, tick `release`, and click **Approve and
    deploy**.
 
-4. Wait for `sign` to finish. Its last step prints "Trial run passed:
+4. Wait for `sign` to finish. A step near the end prints "Trial run passed:
    signed and notarized; no release created; delete the tag (see
    docs/RELEASING.md)". `publish` is skipped.
 
@@ -477,8 +488,8 @@ double-clicking the packages, as a user would. Work through these steps
    and install. `sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check`
    prints `OK`.
 
-3. **Step 3: uninstall package.** Open `Uninstall-fseventsd-watchdog.pkg` and run
-   it. Afterwards nothing is installed, and the log and lock folder are
+3. **Step 3: uninstall package.** Open `Uninstall-fseventsd-watchdog.pkg`
+   and run it. Afterwards nothing is installed, and the log and lock folder are
    kept:
 
    ```sh
@@ -501,8 +512,8 @@ double-clicking the packages, as a user would. Work through these steps
    Afterwards nothing is installed and the log and lock folder are kept
    (the same checks as step 3).
 
-6. **Step 6: install again.** Open `fseventsd-watchdog.pkg` and install. `--check`
-   prints `OK`. The Mac now has the release installed.
+6. **Step 6: install again.** Open `fseventsd-watchdog.pkg` and install.
+   `--check` prints `OK`. The Mac now has the release installed.
 
 7. **Step 7: approval check (DA-8).** Was any approval step needed beyond the
    "Background Items Added" notice (for example, turning the item on in
@@ -578,8 +589,8 @@ page's download button) falls back to the previous good release:
 Then publish a fixed patch release (part 8.2). Keep in mind:
 
 - Packages that people already downloaded stay signed and notarized, so
-  they stay installable (until the Installer certificate expires, 10.1). Withdrawing only stops new downloads from the
-  release page.
+  they stay installable (until the Installer certificate expires, 10.1).
+  Withdrawing only stops new downloads from the release page.
 - The installer has no version gate, so users who installed the bad
   version can install the previous good release or the fixed one over it.
 - Do not revoke a certificate to withdraw one release: revocation

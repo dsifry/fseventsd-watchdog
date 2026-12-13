@@ -12,9 +12,9 @@ unset CDPATH
 # This is a template: scripts/assemble.sh builds the package script from
 # it by putting pkg/lib/common.sh in place of the source line below and
 # adding the last line `main "$3"` (Installer gives the target volume as
-# $3). It never runs or loads another file. It uses only the target
-# volume, and only to compare it with "/"; every path is a constant from
-# common.sh.
+# $3). It loads no other file and runs only the installed program's
+# --check. It uses only the target volume, and only to compare it with
+# "/"; every path is a constant from common.sh.
 #
 # It starts the watchdog and fails only if macOS does not start it. A
 # missing start line or a failed health check is only a warning: the

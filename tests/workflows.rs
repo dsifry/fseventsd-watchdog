@@ -288,6 +288,32 @@ fn ci_requires_shellcheck() {
     );
 }
 
+const UNINSTALL_PAYLOAD_ERROR: &str =
+    "echo \"fseventsd-watchdog: the uninstall package has a payload; it must have none\" >&2";
+
+#[test]
+fn every_workflow_runs_bash_and_explains_its_failures() {
+    for (path, wf) in all_workflows() {
+        // `shell: bash` is `bash --noprofile --norc -eo pipefail {0}`.
+        assert_eq!(
+            wf["defaults"]["run"]["shell"],
+            s("bash"),
+            "{}: defaults.run.shell",
+            path.display()
+        );
+        // A bare `test` that fails stops the step with no message.
+        for (_, job) in jobs(&wf) {
+            for line in runs(job).lines() {
+                assert!(
+                    !line.trim_start().starts_with("test "),
+                    "{}: a bare test with no message: {line}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn ci_runs_on_pushes_to_main() {
     let ci = ci();
@@ -384,9 +410,9 @@ fn ci_builds_an_unsigned_package() {
             "lsbom -s",
             "component.pkg/Bom",
             "-name '._*'",
-            "test ! -e",
-            "uninstall-component.pkg/Bom",
-            "uninstall-component.pkg/Payload",
+            "[ -e \"$y/uninstall-component.pkg/Bom\" ]",
+            "[ -e \"$y/uninstall-component.pkg/Payload\" ]",
+            UNINSTALL_PAYLOAD_ERROR,
             "fseventsd-watchdog: the package contains AppleDouble ._ entries",
             "cargo test --locked --test pkg_build",
         ],
@@ -768,8 +794,9 @@ fn sign_job_signs_notarizes_and_verifies() {
             "pkgutil --expand ",
             "lsbom -s \"$x/component.pkg/Bom\"",
             "find \"$x\" \"$y\" -name '._*'",
-            "test ! -e \"$y/uninstall-component.pkg/Bom\"",
-            "test ! -e \"$y/uninstall-component.pkg/Payload\"",
+            "[ -e \"$y/uninstall-component.pkg/Bom\" ]",
+            "[ -e \"$y/uninstall-component.pkg/Payload\" ]",
+            UNINSTALL_PAYLOAD_ERROR,
             "shasum -a 256",
         ],
     );
@@ -819,6 +846,84 @@ fn sign_job_signs_notarizes_and_verifies() {
     assert!(run_index(sign, "codesign -s") < run_index(sign, "scripts/build-pkg.sh"));
     assert!(run_index(sign, "scripts/build-pkg.sh") < run_index(sign, "notarytool submit"));
     assert!(run_index(sign, "notarytool submit") < run_index(sign, "stapler validate"));
+}
+
+/// Runs the sign job's first step (the identity-name check) with the
+/// two variables, as the user, with an empty environment and a PATH that
+/// has no programs: the step must use shell builtins only.
+fn check_names(app: &str, installer: &str) -> (Option<i32>, String) {
+    support::assert_not_root();
+    let run = release()["jobs"]["sign"]["steps"][0]["run"]
+        .as_str()
+        .expect("name check run")
+        .to_string();
+    let dir = std::env::temp_dir().join(format!("fsw-release-names-{}", std::process::id()));
+    let no_programs = dir.join("empty-path");
+    std::fs::create_dir_all(&no_programs).expect("scratch dir");
+    let result = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &run])
+        .env_clear()
+        .env("PATH", &no_programs)
+        .env("DEVELOPER_ID_APP_NAME", app)
+        .env("DEVELOPER_ID_INSTALLER_NAME", installer)
+        .output()
+        .expect("run bash");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        result.status.code(),
+        String::from_utf8_lossy(&result.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn sign_job_checks_identity_names_first_and_has_a_time_limit() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    assert_eq!(sign["timeout-minutes"], Yaml::Integer(60));
+    let first = &steps(sign)[0];
+    assert_eq!(
+        first["env"]["DEVELOPER_ID_APP_NAME"],
+        s("${{ vars.DEVELOPER_ID_APP_NAME }}")
+    );
+    assert_eq!(
+        first["env"]["DEVELOPER_ID_INSTALLER_NAME"],
+        s("${{ vars.DEVELOPER_ID_INSTALLER_NAME }}")
+    );
+    assert!(first["uses"].is_badvalue(), "the check is the first step");
+
+    let missing = |name: &str| {
+        format!(
+            "fseventsd-watchdog: the {name} variable is empty; set it in the release environment (see docs/RELEASING.md)\n"
+        )
+    };
+    assert_eq!(check_names("App", "Installer"), (Some(0), String::new()));
+    assert_eq!(
+        check_names("", "Installer"),
+        (Some(1), missing("DEVELOPER_ID_APP_NAME"))
+    );
+    assert_eq!(
+        check_names("App", ""),
+        (Some(1), missing("DEVELOPER_ID_INSTALLER_NAME"))
+    );
+    assert_eq!(check_names("", "").0, Some(1));
+}
+
+#[test]
+fn sign_removes_the_p12_files_after_import() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    let run = step_running(sign, "security create-keychain")["run"]
+        .as_str()
+        .expect("keychain run");
+    let removal = "rm -f \"$RUNNER_TEMP/app.p12\" \"$RUNNER_TEMP/installer.p12\"\n";
+    let removed = run.find(removal).expect("the .p12 files are removed");
+    let imported = run.rfind("security import").expect("security import");
+    assert!(
+        imported < removed,
+        "the .p12 files are removed before they are imported"
+    );
+    // The notary key stays until notarization.
+    assert!(!run.contains("rm -f \"$RUNNER_TEMP/notary.p8\""));
 }
 
 #[test]
@@ -1101,7 +1206,27 @@ fn releasing_doc_covers_required_items() {
             "AppleDouble ._ entries",
         ],
     );
-    for stale in ["five years", "stay valid after the certificate expires"] {
+    // The G2 check in Keychain Access (final review): the Issued by line
+    // shows only the common name, the same for both intermediaries.
+    // Compared with line breaks and indents collapsed to single spaces.
+    let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_has(
+        "RELEASING.md (G2 in Keychain Access)",
+        &flat,
+        &[
+            "the **Issued by** line shows only the common name, which is the same for both intermediaries",
+            "expand **Issuer Name**, and read **Organizational Unit**: `G2` is current; `Apple Certification Authority` is the old intermediary, so replace the certificate",
+            "Do not read it from the **Developer ID Certification Authority** entry itself",
+            "A step near the end prints \"Trial run passed:",
+        ],
+    );
+    for stale in [
+        "five years",
+        "stay valid after the certificate expires",
+        "shows the same.",
+        "or similar",
+        "Its last step prints",
+    ] {
         assert!(!doc.contains(stale), "RELEASING.md still says {stale:?}");
     }
     // The page placeholders only (decision F1): no real Team ID shapes
@@ -1112,6 +1237,31 @@ fn releasing_doc_covers_required_items() {
                 || line.contains("Developer ID Installer: "))
                 || line.contains("PLACEHOLDER"),
             "identity example without placeholders: {line}"
+        );
+    }
+}
+
+#[test]
+fn releasing_prose_lines_are_wrapped() {
+    let mut in_fence = false;
+    for (i, line) in releasing_text().lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        // Code blocks, table rows and a line that is one code span
+        // (a command) cannot be wrapped.
+        let trimmed = line.trim();
+        if in_fence
+            || line.starts_with('|')
+            || (trimmed.len() > 1 && trimmed.starts_with('`') && trimmed.ends_with('`'))
+        {
+            continue;
+        }
+        assert!(
+            line.chars().count() <= 80,
+            "RELEASING.md line {} is longer than 80 characters: {line}",
+            i + 1
         );
     }
 }

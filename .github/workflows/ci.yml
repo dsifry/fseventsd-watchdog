@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# bash -eo pipefail, as in release.yml.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     # macOS-only APIs (proc_pid_rusage, launchctl), so macOS runners are
@@ -152,8 +157,10 @@ jobs:
             exit 1
           fi
           # The uninstall component has no payload, so it has no Bom.
-          test ! -e "$y/uninstall-component.pkg/Bom"
-          test ! -e "$y/uninstall-component.pkg/Payload"
+          if [ -e "$y/uninstall-component.pkg/Bom" ] || [ -e "$y/uninstall-component.pkg/Payload" ]; then
+            echo "fseventsd-watchdog: the uninstall package has a payload; it must have none" >&2
+            exit 1
+          fi
 
       - name: Package tests
         run: cargo test --locked --test pkg_build
