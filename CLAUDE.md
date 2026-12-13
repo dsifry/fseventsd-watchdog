@@ -176,6 +176,7 @@ All subagents (coding agents, review agents, background tasks) MUST follow these
 - **ALWAYS** follow TDD — write tests first, watch them fail, then implement
 - **NEVER** self-certify — the orchestrator validates independently
 - **STAY** within declared file scope — do not modify files outside your assigned scope
+- **COMMIT TRAILERS** are exactly the session's attribution lines given by the orchestrator, whatever model you are (an implementer once wrote its own model name and the commit had to be amended)
 
 ### Delivery Scope & Review Iteration
 
@@ -244,6 +245,7 @@ Development patterns and standards are documented in `guides/`:
      persistently in the beads database with rationale tracking — these survive compaction and are available across sessions. -->
 
 - Where the plan's wording and a Confirmed decision in the spec (`docs/superpowers/specs/*-design.md`, Confirmed section) disagree, the Confirmed decision governs. (A plan paraphrase contradicted C7 in WU-9 and cost a review round.)
+- Before narrowing an allow-list or contract in shared code, search the plan for every later consumer. (Narrowing `assemble.sh`'s accepted last lines in PR A dropped `main "$3"`, which PR B needs; per-task reviews could not see it.)
 
 ## Notes
 
