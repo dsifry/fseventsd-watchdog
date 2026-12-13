@@ -189,12 +189,11 @@ the value from standard input, or prompts for it, so nothing lands in your
 shell history:
 
 ```sh
-cd ~/release-keys
-base64 -i app.p12       | gh secret set DEVELOPER_ID_APP_P12_BASE64       --env release
+base64 -i ~/release-keys/app.p12       | gh secret set DEVELOPER_ID_APP_P12_BASE64       --env release
 gh secret set DEVELOPER_ID_APP_P12_PASSWORD       --env release   # prompts; paste the app.p12 export password
-base64 -i installer.p12 | gh secret set DEVELOPER_ID_INSTALLER_P12_BASE64 --env release
+base64 -i ~/release-keys/installer.p12 | gh secret set DEVELOPER_ID_INSTALLER_P12_BASE64 --env release
 gh secret set DEVELOPER_ID_INSTALLER_P12_PASSWORD --env release   # prompts; paste the installer.p12 export password
-base64 -i notary.p8     | gh secret set NOTARY_KEY_P8_BASE64              --env release
+base64 -i ~/release-keys/notary.p8     | gh secret set NOTARY_KEY_P8_BASE64              --env release
 gh secret set NOTARY_KEY_ID    --env release   # prompts; paste the Key ID
 gh secret set NOTARY_ISSUER_ID --env release   # prompts; paste the Issuer ID
 ```
@@ -222,7 +221,11 @@ gh variable list --env release
 ```
 
 (`PAGES_ENABLED` is a separate repository variable for the project page.
-Leave it unset until the first release is published.)
+The page and its deploy workflow, `.github/workflows/pages.yml`, arrive
+with the project-page pull request. Turn on GitHub Pages, set
+`PAGES_ENABLED` to `true` and get the page live before you publish the
+first release: the installer's help links point at the page, so part 7
+waits for it.)
 
 ### 3.4 Turn on immutable releases
 
@@ -338,14 +341,17 @@ is the upgrade test of the draft release (part 6).
 6. Verify both packages, without installing them:
 
    ```sh
-   cd ~/fsw-trial
-   for p in fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg; do
-     pkgutil --check-signature "$p"
-     spctl -a -vv -t install "$p"
-     xcrun stapler validate "$p"
-   done
-   shasum -a 256 fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg
+   (cd ~/fsw-trial &&
+     for p in fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg; do
+       pkgutil --check-signature "$p"
+       spctl -a -vv -t install "$p"
+       xcrun stapler validate "$p"
+     done &&
+     shasum -a 256 fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg)
    ```
+
+   The parentheses run the checks in a subshell, so your shell stays in
+   the clone for the `git` commands in step 8.
 
    - `pkgutil --check-signature` shows "signed by a developer certificate
      issued by Apple for distribution", "Notarization: trusted by the
@@ -450,14 +456,17 @@ Download and check the draft's files:
 ```sh
 mkdir -m 700 ~/fsw-0.2.0
 gh release download v0.2.0 -D ~/fsw-0.2.0
-cd ~/fsw-0.2.0
-shasum -a 256 -c SHA256SUMS
-for p in fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg; do
-  pkgutil --check-signature "$p"
-  spctl -a -vv -t install "$p"
-  xcrun stapler validate "$p"
-done
+(cd ~/fsw-0.2.0 &&
+  shasum -a 256 -c SHA256SUMS &&
+  for p in fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg; do
+    pkgutil --check-signature "$p"
+    spctl -a -vv -t install "$p"
+    xcrun stapler validate "$p"
+  done)
 ```
+
+Run it from the repository clone; the parentheses keep your shell there
+for the `gh` and `git` commands in parts 7 and 8.
 
 Expect the same results as in part 4 step 6, and the SHA-256 values in
 `SHA256SUMS` must match those in the `sign` job log.

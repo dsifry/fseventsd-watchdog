@@ -146,6 +146,32 @@ fn uninstall_panes_cover_spec() {
     );
 }
 
+/// Apple's Distribution XML Reference allows `allowed-os-versions` only
+/// inside `volume-check`, whose `script` attribute is required
+/// (CodeRabbit PR #5). `text` must hold exactly one such block, with
+/// the `os-version` minimum inside it, and no `allowed-os-versions`
+/// anywhere else.
+fn assert_os_check_in_volume_check(name: &str, text: &str) {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let block = "<volume-check script=\"true\"> <allowed-os-versions> \
+                 <os-version min=\"15.0\"/> </allowed-os-versions> </volume-check>";
+    assert_eq!(
+        flat.matches(block).count(),
+        1,
+        "{name}: no volume-check block holding the OS check:\n{text}"
+    );
+    assert_eq!(
+        flat.matches("<allowed-os-versions>").count(),
+        1,
+        "{name}: allowed-os-versions outside volume-check"
+    );
+    assert_eq!(
+        flat.matches("<volume-check").count(),
+        1,
+        "{name}: one volume-check"
+    );
+}
+
 #[test]
 fn distribution_templates_pin_os_arch_domains_panes_titles() {
     let install = read("pkg/distribution.xml");
@@ -161,6 +187,8 @@ fn distribution_templates_pin_os_arch_domains_panes_titles() {
     ];
     assert_has("install template", &install, &common);
     assert_has("uninstall template", &uninstall, &common);
+    assert_os_check_in_volume_check("install template", &install);
+    assert_os_check_in_volume_check("uninstall template", &uninstall);
 
     assert_has(
         "install template",
@@ -568,6 +596,8 @@ fn distributions_in_built_packages() {
     ];
     assert_has("install Distribution", &install, &shared);
     assert_has("uninstall Distribution", &uninstall, &shared);
+    assert_os_check_in_volume_check("install Distribution", &install);
+    assert_os_check_in_volume_check("uninstall Distribution", &uninstall);
     assert_has(
         "install Distribution",
         &install,

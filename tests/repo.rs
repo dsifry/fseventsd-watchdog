@@ -25,29 +25,95 @@ fn cargo_metadata_names_licence_and_repository() {
     );
 }
 
-/// The keys of one `[table]` in a TOML file, in order. Enough for the
-/// flat tables these tests read (no inline tables spanning lines).
-fn table_keys(text: &str, table: &str) -> Vec<String> {
-    let header = format!("[{table}]");
+/// The dotted-key segments of a TOML table header such as
+/// `target.'cfg(unix)'.dependencies`, with quotes removed. Dots inside
+/// quotes do not split.
+fn header_segments(header: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut segment = String::new();
+    let mut quote: Option<char> = None;
+    for c in header.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '.') => segments.push(std::mem::take(&mut segment).trim().to_string()),
+            (_, c) => segment.push(c),
+        }
+    }
+    segments.push(segment.trim().to_string());
+    segments
+}
+
+/// The names of the normal (shipped) dependencies in a Cargo manifest:
+/// `[dependencies]`, `[dependencies.NAME]`, `[target.T.dependencies]` and
+/// `[target.T.dependencies.NAME]`. Dev- and build-dependencies are not
+/// shipped in the binary and are left out.
+fn shipped_dependencies(manifest: &str) -> Vec<String> {
+    let mut names = Vec::new();
     let mut inside = false;
-    let mut keys = Vec::new();
-    for line in text.lines().map(str::trim) {
+    for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
-            inside = line == header;
+            let header = line.trim_start_matches('[').trim_end_matches(']');
+            let segments = header_segments(header);
+            let rest = match segments.first().map(String::as_str) {
+                Some("dependencies") => &segments[1..],
+                Some("target") if segments.get(2).is_some_and(|s| s == "dependencies") => {
+                    &segments[3..]
+                }
+                _ => {
+                    inside = false;
+                    continue;
+                }
+            };
+            inside = rest.is_empty();
+            if let Some(name) = rest.first() {
+                names.push(name.clone());
+            }
             continue;
         }
         if inside && !line.is_empty() && !line.starts_with('#') {
-            let key = line.split('=').next().unwrap_or_default().trim();
-            keys.push(key.to_string());
+            let key = line.split(['=', '.']).next().unwrap_or_default().trim();
+            names.push(key.trim_matches('"').to_string());
         }
     }
-    keys
+    names
+}
+
+#[test]
+fn shipped_dependencies_reads_every_normal_dependency_table() {
+    let manifest = r#"
+[dependencies]
+libc = "0.2"
+serde.version = "1"
+
+[dependencies.log]
+version = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
+[target."x86_64-apple-darwin".dependencies.rand]
+version = "0.9"
+
+[dev-dependencies]
+yaml-rust2 = "0.13"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+cc = "1"
+"#;
+    assert_eq!(
+        shipped_dependencies(manifest),
+        ["libc", "serde", "log", "core-foundation", "rand"]
+    );
 }
 
 #[test]
 fn shipped_dependencies_are_libc_only() {
     let toml = std::fs::read_to_string(root().join("Cargo.toml")).expect("Cargo.toml exists");
-    assert_eq!(table_keys(&toml, "dependencies"), ["libc"]);
+    assert_eq!(shipped_dependencies(&toml), ["libc"]);
 }
 
 #[test]

@@ -236,8 +236,15 @@ fn ci_runs_three_images_and_coverage_on_latest() {
         &[
             "cargo fmt --all --check",
             "cargo clippy --all-targets -- -D warnings",
-            "cargo test --locked",
         ],
+    );
+    assert_eq!(
+        step_runs(test)
+            .iter()
+            .filter(|r| r.trim() == "cargo test --locked")
+            .count(),
+        1,
+        "the test job has no step whose run is exactly `cargo test --locked`"
     );
 
     let coverage = &ci["jobs"]["coverage"];
@@ -270,22 +277,27 @@ fn ci_requires_shellcheck() {
     let ci = ci();
     let test = &ci["jobs"]["test"];
     assert_eq!(test["env"]["FSW_REQUIRE_SHELLCHECK"], s("1"));
-    let runs: Vec<&str> = steps(test)
-        .iter()
-        .filter_map(|st| st["run"].as_str())
-        .collect();
+    let runs = step_runs(test);
     let install = runs
         .iter()
         .position(|r| r.trim() == "brew install shellcheck")
         .expect("a `brew install shellcheck` step");
     let cargo_test = runs
         .iter()
-        .position(|r| r.contains("cargo test --locked"))
+        .position(|r| r.trim() == "cargo test --locked")
         .expect("a cargo test step");
     assert!(
         install < cargo_test,
         "shellcheck is installed after the tests"
     );
+}
+
+/// The `run` text of each step of `job` that has one, in order.
+fn step_runs(job: &Yaml) -> Vec<&str> {
+    steps(job)
+        .iter()
+        .filter_map(|st| st["run"].as_str())
+        .collect()
 }
 
 const UNINSTALL_PAYLOAD_ERROR: &str =
@@ -350,31 +362,57 @@ fn ci_uses_the_toolchain_file() {
     }
 }
 
-/// The arguments of the `scripts/build-pkg.sh` call in `text`, split on
-/// whitespace with double-quoted words kept whole.
+/// `line` split into shell words on whitespace, with double quotes
+/// removed and double-quoted text kept whole. A word that is only quotes
+/// (`""`) is still a word: whether a word has started is tracked apart
+/// from its content.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quoted = false;
+    for c in line.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                started = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            c => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    assert!(!quoted, "unbalanced double quote in {line:?}");
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+#[test]
+fn shell_words_keeps_empty_quoted_arguments() {
+    assert_eq!(shell_words("a  \"b c\"\td"), ["a", "b c", "d"]);
+    assert_eq!(shell_words("x A B C \"\""), ["x", "A", "B", "C", ""]);
+    assert_eq!(shell_words("x \"\" B"), ["x", "", "B"]);
+    assert_eq!(shell_words("x \"$v\"\"\"y"), ["x", "$vy"]);
+    assert!(shell_words("   ").is_empty());
+}
+
+/// The arguments of the `scripts/build-pkg.sh` call in `text`.
 fn build_pkg_arguments(text: &str) -> Vec<String> {
     let line = text
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("scripts/build-pkg.sh "))
         .expect("a scripts/build-pkg.sh call");
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quoted = false;
-    for c in line.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !word.is_empty() {
-                    words.push(std::mem::take(&mut word));
-                }
-            }
-            c => word.push(c),
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
+    let mut words = shell_words(line);
     words.remove(0);
     words
 }
@@ -1270,6 +1308,60 @@ fn releasing_prose_lines_are_wrapped() {
             i + 1
         );
     }
+}
+
+/// Every `cd` in a command block runs in a subshell, so the reader's
+/// shell stays in the repository clone for the `git` and `gh` commands
+/// that follow (CodeRabbit PR #5).
+#[test]
+fn releasing_commands_never_leave_the_clone() {
+    let doc = releasing_text();
+    let mut in_fence = false;
+    for (i, line) in doc.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            assert!(
+                !line.trim_start().starts_with("cd "),
+                "RELEASING.md line {}: a bare cd leaves the clone: {line}",
+                i + 1
+            );
+        }
+    }
+    assert_has(
+        "RELEASING.md (subshells)",
+        &doc,
+        &["(cd ~/fsw-trial &&", "(cd ~/fsw-0.2.0 &&"],
+    );
+}
+
+/// `PAGES_ENABLED` and the page go live before the first release is
+/// published (part 7 waits for the page; CodeRabbit PR #5).
+#[test]
+fn releasing_puts_the_page_before_publishing() {
+    let doc = releasing_text();
+    assert!(
+        !doc.contains("Leave it unset until the first release is published"),
+        "RELEASING.md still delays PAGES_ENABLED until after publishing"
+    );
+    let flat = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let variable = flat
+        .find("(`PAGES_ENABLED` is a separate repository variable")
+        .expect("the PAGES_ENABLED note");
+    let publishing = flat.find("## 7. Publishing").expect("part 7");
+    let note = &flat[variable..publishing];
+    assert_has(
+        "RELEASING.md (PAGES_ENABLED note)",
+        note,
+        &[
+            "`.github/workflows/pages.yml`",
+            "project-page pull request",
+            "before you publish the first release",
+            "part 7 waits for it",
+        ],
+    );
 }
 
 #[test]
