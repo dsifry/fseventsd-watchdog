@@ -8,13 +8,14 @@
 #
 #     ./scripts/uninstall.sh
 #
-# It stops the launchd job and removes the program and the launchd
-# plist. It also removes a copy that an earlier version installed in the
-# old location, if that is safe (see remove_old_location in
-# pkg/lib/common.sh). It keeps the log file and tells you where it is.
-# It also leaves the watchdog's lock folder in /var/run alone (see the
-# end of this script for why). Safe to run again: anything already gone
-# is skipped.
+# It stops the launchd job and removes the program, the uninstall
+# helper and the launchd plist, and makes macOS forget the installer
+# package's receipt if there is one. It also removes a copy that an
+# earlier version installed in the old location, if that is safe (see
+# remove_old_location in pkg/lib/common.sh). It keeps the log file and
+# tells you where it is. It also leaves the watchdog's lock folder in
+# /var/run alone (see the end of this script for why). Safe to run
+# again: anything already gone is skipped.
 #
 # Before it stops or removes anything, it checks that only root can
 # change the folders the files are in, as the installer does. Root
@@ -70,11 +71,12 @@ esac
 cd -P "${script_dir}/.."
 readonly REPO_DIR="${PWD}"
 
-# Refuse unless the file running is this repository's own
-# scripts/uninstall.sh, with common.sh beside it: a copy of this script
-# (or a link to it) elsewhere would load whatever common.sh sits above
-# that copy. BASH_SOURCE may be relative to the folder the user ran this
-# from; cd above set OLDPWD to that folder.
+# Refuse unless the file running is REPO_DIR/scripts/uninstall.sh and
+# REPO_DIR/pkg/lib/common.sh is there. A copy of this script (or a link
+# to it) elsewhere is refused, unless it sits in a scripts/ folder beside
+# a pkg/lib/common.sh: then it loads that common.sh, its own folder's.
+# BASH_SOURCE may be relative to the folder the user ran this from; cd
+# above set OLDPWD to that folder.
 case "${BASH_SOURCE[0]}" in
   /*) running_script="${BASH_SOURCE[0]}" ;;
   *) running_script="${OLDPWD}/${BASH_SOURCE[0]}" ;;
@@ -85,13 +87,15 @@ esac
 # shellcheck source=pkg/lib/common.sh
 source "${REPO_DIR}/pkg/lib/common.sh"
 
-# Which of the files are there: the program, the launchd plist, and the
-# temporary names a failed install could have left behind. Not the log.
+# Which of the files are there: the program, the launchd plist, the
+# temporary names a failed install could have left behind, and the
+# uninstall helper (last, as the helper removes itself last). Not the
+# log.
 # The folders above each one found are checked now, before anything is
 # stopped or removed, so a refusal leaves everything as it was. This
 # needs no password.
 step "Checking that only root can change the folders the installed files are in"
-plan_removal "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}"
+plan_removal "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}" "${HELPER_TMP}" "${HELPER_DST}"
 printf 'ok\n'
 
 removed=0
@@ -102,7 +106,7 @@ if [ "${stopped}" -eq 1 ]; then removed=1; fi
 # Only the files found above are removed. A file that has appeared since
 # then is left alone (the folders above it were not checked); running
 # this again takes care of it.
-for path in "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}"; do
+for path in "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}" "${HELPER_TMP}" "${HELPER_DST}"; do
   if planned "${path}"; then
     step "Removing ${path}"
     /usr/bin/sudo /bin/rm -f "${path}"
@@ -118,6 +122,11 @@ done
 # checks it on its own, and leaves an old copy it cannot safely remove.
 remove_old_location
 if [ "${old_removed}" -eq 1 ]; then removed=1; fi
+
+# If the installer package put the files here, macOS keeps a receipt
+# for it; forget it, so nothing says the watchdog is still installed.
+# With no receipt this does nothing and asks for no password.
+forget_receipt
 
 step "Summary"
 if [ "${removed}" -eq 1 ]; then

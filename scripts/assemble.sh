@@ -10,10 +10,17 @@
 #     source "${COMMON_SH:?only scripts/assemble.sh can build this file}"
 #
 # exactly once. This replaces the pair with pkg/lib/common.sh (all but
-# its first line, the shellcheck shell directive), adds LAST_LINE at the
-# end, and writes the result to OUTPUT, mode 0755. The result loads
-# nothing at run time: it refuses to write a file in which any line
-# runs `source` or `.`.
+# its first line, which must be exactly the shellcheck shell directive
+# `# shellcheck shell=bash`), adds LAST_LINE at the end, and writes the
+# result to OUTPUT, mode 0755.
+#
+# LAST_LINE must be exactly `main "$@"` (the installed helper) or
+# `main --package "$3"` (the uninstall package's postinstall); anything
+# else is refused. As a guard against mistakes, it also refuses to write
+# a file in which a line starts with `source` or `.`. That guard reads
+# only each line's first word, so it is not a proof that the result
+# loads nothing at run time: the template and common.sh are reviewed
+# for that.
 #
 # Run it as yourself: it only reads the repository and writes OUTPUT
 # (through OUTPUT.tmp, then a rename). scripts/install.sh and
@@ -53,11 +60,12 @@ readonly COMMON="${script_dir}/../pkg/lib/common.sh"
 if [ -z "${OUTPUT}" ]; then
   die "OUTPUT must not be empty"
 fi
-# One line: empty, or with a newline (or any control character), is
-# refused.
-if [ -z "${LAST_LINE}" ] || [ "${LAST_LINE}" != "${LAST_LINE%%[[:cntrl:]]*}" ]; then
-  die "LAST_LINE must be one non-empty line"
-fi
+# Only the two main calls; the last line is never a place to add code.
+# shellcheck disable=SC2016  # the allowed lines are text, not expansions
+case "${LAST_LINE}" in
+  'main "$@"' | 'main --package "$3"') ;;
+  *) die 'LAST_LINE must be exactly main "$@" or main --package "$3"' ;;
+esac
 if [ ! -f "${TEMPLATE}" ]; then
   die "${TEMPLATE} is missing or is not an ordinary file"
 fi
@@ -112,6 +120,11 @@ fi
 
 read_lines "${COMMON}"
 common_count="${#lines[@]}"
+# The line dropped from common.sh must be the shell directive and
+# nothing else, so no code is lost with it.
+if [ "${common_count}" -eq 0 ] || [ "${lines[0]}" != "# shellcheck shell=bash" ]; then
+  die "${COMMON}: its first line must be exactly # shellcheck shell=bash"
+fi
 
 # Writes one line of the result, unless it would load a file at run
 # time.

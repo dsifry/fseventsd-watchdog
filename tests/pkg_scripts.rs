@@ -203,9 +203,134 @@ fn assemble_refuses_template_without_exactly_one_marker() {
         );
     }
 
-    // Wrong argument count.
+    // An empty OUTPUT (three arguments, one of them empty).
     let run = run_assemble(repo_path(HELPER).to_str().unwrap(), "", TERMINAL_LAST);
-    assert_ne!(run.status.code(), Some(0));
+    assert_eq!(run.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&run.stderr).contains("OUTPUT must not be empty"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Runs `assemble.sh` with exactly `args`, as the user, with an empty
+/// environment.
+fn run_assemble_args(args: &[&str]) -> Output {
+    support::assert_not_root();
+    Command::new(repo_path(ASSEMBLE))
+        .args(args)
+        .env_clear()
+        .output()
+        .expect("run assemble.sh")
+}
+
+#[test]
+fn assemble_refuses_a_wrong_argument_count() {
+    let dir = scratch_dir("argc");
+    let output = format!("{dir}/out");
+    let template = repo_path(HELPER).to_str().unwrap().to_owned();
+    let usage = "assemble.sh: usage: scripts/assemble.sh TEMPLATE OUTPUT LAST_LINE\n";
+    for args in [
+        vec![],
+        vec![template.as_str()],
+        vec![template.as_str(), output.as_str()],
+        vec![template.as_str(), output.as_str(), TERMINAL_LAST, "x"],
+    ] {
+        let run = run_assemble_args(&args);
+        assert_eq!(run.status.code(), Some(1), "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&run.stderr), usage, "{args:?}");
+        assert!(!std::path::Path::new(&output).exists(), "{args:?}");
+        assert!(!std::path::Path::new(&format!("{output}.tmp")).exists());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn assemble_accepts_only_the_two_main_lines() {
+    // The two forms of the helper (spec §4), and nothing else: a last
+    // line is never a place to add code.
+    for last in [TERMINAL_LAST, PACKAGE_LAST] {
+        let (output, text) = assembled("last-ok", last);
+        assert!(text.ends_with(&format!("\n{last}\n")), "{last}");
+        assert_eq!(mode_of(&output), 0o755);
+    }
+    let dir = scratch_dir("last-refused");
+    for last in [
+        "main \"$@\"; . /tmp/x",
+        "builtin source /tmp/x",
+        "command . /tmp/x",
+        "main",
+        "main \"$@\" ",
+        " main \"$@\"",
+        "main --package \"$3\"x",
+        "main --package \"$1\"",
+        "main \"$@\"\nsource /tmp/x",
+        "",
+    ] {
+        let output = format!("{dir}/out");
+        let run = run_assemble(repo_path(HELPER).to_str().unwrap(), &output, last);
+        assert_eq!(run.status.code(), Some(1), "{last:?}");
+        assert!(
+            String::from_utf8_lossy(&run.stderr).contains("LAST_LINE must be"),
+            "{last:?}: {run:?}"
+        );
+        assert!(!std::path::Path::new(&output).exists(), "{last:?}");
+        assert!(
+            !std::path::Path::new(&format!("{output}.tmp")).exists(),
+            "{last:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn assemble_refuses_common_without_its_shell_directive() {
+    // assemble.sh drops common.sh's first line, so that line must be the
+    // shellcheck shell directive and nothing else. It finds common.sh
+    // from its own location, so a copy of it runs here beside a scratch
+    // common.sh.
+    let common = read(COMMON);
+    let (first, rest) = common.split_once('\n').expect("common.sh has lines");
+    assert_eq!(first, "# shellcheck shell=bash");
+    let dir = scratch_dir("common-line1");
+    let cases = [
+        ("exact", common.clone(), true),
+        (
+            "other-directive",
+            format!("# shellcheck shell=sh\n{rest}"),
+            false,
+        ),
+        ("code-first", format!("readonly X=1\n{common}"), false),
+        ("blank-first", format!("\n{common}"), false),
+        ("trailing-space", format!("{first} \n{rest}"), false),
+        ("missing", rest.to_owned(), false),
+    ];
+    for (name, text, ok) in cases {
+        let root = format!("{dir}/{name}");
+        std::fs::create_dir_all(format!("{root}/scripts")).unwrap();
+        std::fs::create_dir_all(format!("{root}/pkg/lib")).unwrap();
+        let copy = format!("{root}/scripts/assemble.sh");
+        std::fs::write(&copy, read(ASSEMBLE)).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(format!("{root}/pkg/lib/common.sh"), text).unwrap();
+        let output = format!("{root}/out");
+        support::assert_not_root();
+        let run = Command::new(&copy)
+            .args([repo_path(HELPER).to_str().unwrap(), &output, TERMINAL_LAST])
+            .env_clear()
+            .output()
+            .expect("run the copy of assemble.sh");
+        let built = std::path::Path::new(&output).exists();
+        if ok {
+            assert_eq!(run.status.code(), Some(0), "{name}: {run:?}");
+            assert!(built, "{name}");
+        } else {
+            assert_eq!(run.status.code(), Some(1), "{name}: {run:?}");
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains("# shellcheck shell=bash"),
+                "{name}: {run:?}"
+            );
+            assert!(!built, "{name}");
+            assert!(!std::path::Path::new(&format!("{output}.tmp")).exists());
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

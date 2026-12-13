@@ -89,6 +89,7 @@ version.
 | File | What it is |
 |---|---|
 | `/Library/PrivilegedHelperTools/fseventsd-watchdog` | The program. |
+| `/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall` | The uninstaller (see [Uninstall](#uninstall)). |
 | `/Library/LaunchDaemons/local.fseventsd-watchdog.plist` | The launchd job. launchd is the part of macOS that starts background programs; this file tells it to start the watchdog at boot and to restart it if it stops. |
 | `/var/log/fseventsd-watchdog.log` | The log file. It is created when the watchdog first runs. |
 | `/var/run/fseventsd-watchdog/` | A small folder that only root can open. It holds one empty file, `lock`, that makes sure only one copy of the watchdog runs. The installer does not create it: the watchdog creates it each time it starts. macOS empties `/var/run` whenever the Mac starts up, so the watchdog recreates it at every boot. |
@@ -229,13 +230,25 @@ launchd.
 
 ## Uninstall
 
+In Terminal, run the uninstaller that the installer put in place:
+
+```sh
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall
+```
+
+Source installs made before the uninstaller existed do not have that
+file. For those, run the script from your checkout instead (it works
+for any install, and asks for your password itself):
+
 ```sh
 cd ~/Developer/fseventsd-watchdog
 ./scripts/uninstall.sh
 ```
 
-Run this in Terminal too. It stops the watchdog and removes the program
-and the launchd job file. It is safe to run more than once.
+Either way, it stops the watchdog and removes the program, the
+uninstaller and the launchd job file, and makes macOS forget the
+installer package's receipt if there is one. It is safe to run more
+than once.
 
 It keeps two things:
 

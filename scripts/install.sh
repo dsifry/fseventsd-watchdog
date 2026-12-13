@@ -6,19 +6,22 @@
 #
 #     ./scripts/install.sh
 #
-# It builds the program as you, and only then asks for your password so
-# that root can put two files in place and start the job. (Before the
-# build it makes sudo forget any password it still remembers, so that
-# nothing in the build can use it.)
+# It builds the program and the uninstall helper as you, and only then
+# asks for your password so that root can put three files in place and
+# start the job. (Before the build it makes sudo forget any password it
+# still remembers, so that nothing in the build can use it.)
 #
 #     /Library/PrivilegedHelperTools/fseventsd-watchdog        (the program)
+#     /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall
+#                                                              (the uninstaller)
 #     /Library/LaunchDaemons/local.fseventsd-watchdog.plist    (the launchd job)
 #
 # Safe to run again: it stops the installed copy, replaces it and starts
 # the new one. Once the new one is started, it removes a copy that an
 # earlier version installed in the old location, if that is safe (see
 # remove_old_location in pkg/lib/common.sh). To remove everything, run
-# ./scripts/uninstall.sh.
+# sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall (or
+# ./scripts/uninstall.sh).
 #
 # Every system tool is called by its absolute path, so nothing in your
 # PATH can stand in for it. The one exception is cargo, which lives in
@@ -109,6 +112,9 @@ cd -P "${script_dir}/.."
 readonly REPO_DIR="${PWD}"
 readonly BUILT="${REPO_DIR}/target/release/fseventsd-watchdog"
 readonly PLIST_SRC="${REPO_DIR}/launchd/local.fseventsd-watchdog.plist"
+# The uninstall helper, assembled from pkg/uninstall-helper.sh and
+# pkg/lib/common.sh into one file that loads nothing at run time.
+readonly HELPER_BUILT="${REPO_DIR}/target/pkg/fseventsd-watchdog-uninstall"
 
 [ -f "${REPO_DIR}/Cargo.toml" ] || die "${REPO_DIR} does not look like the fseventsd-watchdog repository"
 
@@ -143,6 +149,13 @@ require_plain_file "${BUILT}"
 "${BUILT}" --version
 /usr/bin/plutil -lint "${PLIST_SRC}"
 
+# assemble.sh writes the helper through a temporary name and a rename,
+# so the file found there afterwards comes from this run.
+step "Assembling the uninstall helper as you (scripts/assemble.sh)"
+/bin/mkdir -p "${REPO_DIR}/target/pkg"
+"${REPO_DIR}/scripts/assemble.sh" "${REPO_DIR}/pkg/uninstall-helper.sh" "${HELPER_BUILT}" 'main "$@"'
+require_plain_file "${HELPER_BUILT}"
+
 # The folder for the program may not exist yet. It is checked here if
 # it is there (a symlink counts as there, and is refused); if it is
 # missing, root creates it further down and it is checked then. A
@@ -158,6 +171,7 @@ if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
 fi
 require_file_or_absent "${BIN_DST}"
 require_file_or_absent "${PLIST_DST}"
+require_file_or_absent "${HELPER_DST}"
 printf 'ok\n'
 
 # --- From here on, root is needed --------------------------------------
@@ -190,10 +204,15 @@ stop_job "The installed watchdog was not stopped and no files were replaced." "T
 # kill a program whose file was overwritten in place. Each source is
 # checked once more right before root copies it.
 step "Installing ${BIN_DST} (root:wheel, mode 0755)"
-/usr/bin/sudo /bin/rm -f "${BIN_TMP}" "${PLIST_TMP}"
+/usr/bin/sudo /bin/rm -f "${BIN_TMP}" "${PLIST_TMP}" "${HELPER_TMP}"
 require_plain_file "${BUILT}"
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 "${BUILT}" "${BIN_TMP}"
 /usr/bin/sudo /bin/mv -f "${BIN_TMP}" "${BIN_DST}"
+
+step "Installing ${HELPER_DST} (root:wheel, mode 0755)"
+require_plain_file "${HELPER_BUILT}"
+/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 "${HELPER_BUILT}" "${HELPER_TMP}"
+/usr/bin/sudo /bin/mv -f "${HELPER_TMP}" "${HELPER_DST}"
 
 step "Installing ${PLIST_DST} (root:wheel, mode 0644)"
 require_plain_file "${PLIST_SRC}"
@@ -228,7 +247,7 @@ printf 'Program:      %s\n' "${BIN_DST}"
 printf 'launchd job:  %s\n' "${PLIST_DST}"
 printf 'Log file:     %s\n' "${LOG_FILE}"
 printf 'Health check: sudo %s --check\n' "${BIN_DST}"
-printf 'Uninstall:    %s/scripts/uninstall.sh\n' "${REPO_DIR}"
+printf 'Uninstall:    sudo %s   (or %s/scripts/uninstall.sh)\n' "${HELPER_DST}" "${REPO_DIR}"
 
 if [ "${check_ok}" -ne 1 ] || [ "${saw_start}" -ne 1 ]; then
   if [ "${check_ok}" -ne 1 ]; then

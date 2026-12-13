@@ -111,6 +111,20 @@ const BOOTOUT_BY_PATH: &str =
 const BOOTOUT_BY_LABEL: &str =
     "${AS_ROOT:+\"$AS_ROOT\"} /bin/launchctl bootout \"system/${LABEL}\" || true";
 
+/// Where the installer assembles the uninstall helper, as the user,
+/// inside the repository (spec §2, §4).
+const HELPER_BUILT: &str =
+    "readonly HELPER_BUILT=\"${REPO_DIR}/target/pkg/fseventsd-watchdog-uninstall\"";
+const HELPER_MKDIR: &str = "/bin/mkdir -p \"${REPO_DIR}/target/pkg\"";
+const HELPER_ASSEMBLE: &str = "\"${REPO_DIR}/scripts/assemble.sh\" \"${REPO_DIR}/pkg/uninstall-helper.sh\" \"${HELPER_BUILT}\" 'main \"$@\"'";
+const HELPER_CHECK: &str = "require_plain_file \"${HELPER_BUILT}\"";
+const HELPER_COPY: &str =
+    "/usr/bin/sudo /usr/bin/install -o root -g wheel -m 0755 \"${HELPER_BUILT}\" \"${HELPER_TMP}\"";
+const HELPER_RENAME: &str = "/usr/bin/sudo /bin/mv -f \"${HELPER_TMP}\" \"${HELPER_DST}\"";
+/// The installer's one `rm` as root: the three temp names.
+const INSTALL_TEMPS_RM: &str =
+    "/usr/bin/sudo /bin/rm -f \"${BIN_TMP}\" \"${PLIST_TMP}\" \"${HELPER_TMP}\"";
+
 /// The plist path the scripts must use: the launchd directory plus the
 /// production label.
 fn plist_path() -> String {
@@ -528,6 +542,119 @@ fn uninstall_refuses_a_copy_outside_its_repository() {
         "{:?}",
         &lines[check..source - 1]
     );
+}
+
+/// The uninstaller's lines that find the repository and check that the
+/// running file is its own `scripts/uninstall.sh`: from `script_path=`
+/// to the check, with its `die` in front. Every command in them is a
+/// shell builtin.
+fn uninstall_location_block() -> String {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let from = only_line(&uninstall, "script_path=\"${BASH_SOURCE[0]}\"");
+    let to = only_line(&uninstall, UNINSTALL_REPO_CHECK);
+    let block = &lines[from - 1..to];
+    for line in block {
+        // A case pattern (`*/*)`) is text, not a command.
+        let mut code = code_of(line);
+        if code.trim_end().ends_with(";;")
+            && let Some((_, rest)) = code.split_once(") ")
+        {
+            code = rest.to_owned();
+        }
+        assert!(!code.contains('/') && !code.contains("sudo"), "{line}");
+        for command in code.split("&&").flat_map(|c| c.split("||")) {
+            let command = command.trim().trim_end_matches(";;").trim();
+            let Some(first) = command.split_whitespace().next() else {
+                continue;
+            };
+            assert!(
+                ["case", "esac", "cd", "readonly", "[", "die"].contains(&first)
+                    || (first.ends_with('=')
+                        && first[..first.len() - 1]
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == '_')),
+                "not a builtin: `{first}` in `{line}`"
+            );
+        }
+    }
+    format!(
+        "set -euo pipefail\n{}{}\nprintf '%s\\n' \"${{REPO_DIR}}\"\n",
+        function_text(&uninstall, "die"),
+        block.join("\n")
+    )
+}
+
+#[test]
+fn uninstall_finds_its_repository_from_any_working_folder() {
+    // Only the location block runs (builtins only), in a scratch
+    // repository, never the whole script.
+    let block = uninstall_location_block();
+    let dir = scratch_dir("location");
+    let make_repo = |root: &str, with_common: bool| {
+        std::fs::create_dir_all(format!("{root}/scripts")).unwrap();
+        std::fs::write(format!("{root}/scripts/uninstall.sh"), &block).unwrap();
+        if with_common {
+            std::fs::create_dir_all(format!("{root}/pkg/lib")).unwrap();
+            std::fs::write(format!("{root}/pkg/lib/common.sh"), "").unwrap();
+        }
+    };
+    let repo = format!("{dir}/repo");
+    make_repo(&repo, true);
+    let run = |cwd: &str, script: &str| {
+        support::assert_not_root();
+        let out = Command::new("/bin/bash")
+            .arg(script)
+            .current_dir(cwd)
+            .env_clear()
+            .output()
+            .expect("run bash");
+        ShellRun {
+            code: out.status.code(),
+            out: String::from_utf8_lossy(&out.stdout).into_owned(),
+            err: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+    let absolute = format!("{repo}/scripts/uninstall.sh");
+    for (cwd, script) in [
+        (repo.clone(), "./scripts/uninstall.sh"),
+        (format!("{repo}/scripts"), "./uninstall.sh"),
+        (dir.clone(), absolute.as_str()),
+    ] {
+        let r = run(&cwd, script);
+        assert_eq!(
+            (r.code, r.out.as_str(), r.err.as_str()),
+            (Some(0), format!("{repo}\n").as_str(), ""),
+            "{cwd} {script}"
+        );
+    }
+
+    // What it refuses: a link to it from a folder that is not a scripts/
+    // folder beside pkg/lib/common.sh, and a copy in a scripts/ folder
+    // with no common.sh beside it.
+    let refusal = "ERROR: run this from the fseventsd-watchdog repository (scripts/uninstall.sh)\n";
+    std::os::unix::fs::symlink(&absolute, format!("{dir}/link.sh")).unwrap();
+    let bare = format!("{dir}/bare");
+    make_repo(&bare, false);
+    for (cwd, script) in [
+        (dir.clone(), "./link.sh"),
+        (bare.clone(), "./scripts/uninstall.sh"),
+    ] {
+        let r = run(&cwd, script);
+        assert_eq!(
+            (r.code, r.out.as_str(), r.err.as_str()),
+            (Some(1), "", refusal),
+            "{cwd} {script}"
+        );
+    }
+    // What it does not refuse (the guarantee is only this much): a copy
+    // in another scripts/ folder beside a pkg/lib/common.sh is that
+    // folder's own, and loads that common.sh.
+    let other = format!("{dir}/other");
+    make_repo(&other, true);
+    let r = run(&other, "./scripts/uninstall.sh");
+    assert_eq!((r.code, r.out), (Some(0), format!("{other}\n")));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -950,10 +1077,13 @@ fn install_refuses_symlinked_sources() {
             );
         }
     }
-    // These are the only two files root reads from the repository.
+    // These (and the assembled helper, see
+    // install_assembles_and_installs_the_helper) are the only files root
+    // reads from the repository.
     for line in code_lines_with(&install, "/usr/bin/sudo ") {
         let text = lines[line - 1];
         if text.contains("${BUILT}")
+            || text.contains("${HELPER_BUILT}")
             || text.contains("${PLIST_SRC}")
             || text.contains("${REPO_DIR}")
         {
@@ -1200,6 +1330,7 @@ fn install_refuses_directories_others_can_write() {
         "/bin/mv",
         "/bin/rm",
         "\"${BUILT}\" \"${BIN_TMP}\"",
+        "\"${HELPER_BUILT}\" \"${HELPER_TMP}\"",
         "stop_job \"",
         "start_job_and_wait_for_start_line",
         "remove_old_location",
@@ -1241,7 +1372,7 @@ fn install_refuses_odd_destinations() {
     let install = read(INSTALL);
     only_line(&read(COMMON), "require_file_or_absent() {");
     let first_sudo = first_root_sudo(&install);
-    for dest in ["${BIN_DST}", "${PLIST_DST}"] {
+    for dest in ["${BIN_DST}", "${PLIST_DST}", "${HELPER_DST}"] {
         let line = only_line(&install, &format!("require_file_or_absent \"{dest}\""));
         assert!(line < first_sudo);
     }
@@ -1305,11 +1436,12 @@ fn install_binary_goes_to_temp_name_then_mv() {
         &install,
         "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 1755 \"${BIN_DIR}\"",
     );
+    let helper_copy = only_line(&install, HELPER_COPY);
     assert_eq!(
         code_lines_with(&install, "/usr/bin/install "),
-        [made_dir, copy, plist_copy]
+        [made_dir, copy, helper_copy, plist_copy]
     );
-    assert_eq!(code_lines_with(&install, "/bin/mv ").len(), 2);
+    assert_eq!(code_lines_with(&install, "/bin/mv ").len(), 3);
     assert!(code_lines_with(&install, "/bin/cp ").is_empty());
     assert!(code_lines_with(&install, "chmod").is_empty());
     assert!(code_lines_with(&install, "chown").is_empty());
@@ -1317,6 +1449,63 @@ fn install_binary_goes_to_temp_name_then_mv() {
     // The job is started from the installed plist, after both renames.
     let start = only_line(&install, "start_job_and_wait_for_start_line");
     assert!(plist_rename < start);
+}
+
+#[test]
+fn install_assembles_and_installs_the_helper() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let build = build_line(&install);
+    let first_root = first_root_sudo(&install);
+
+    // Assembled as the user, after the build and before any root
+    // command, into the repository's own target folder.
+    only_line(&install, HELPER_BUILT);
+    let mkdir = only_line(&install, HELPER_MKDIR);
+    assert_eq!(lines[mkdir - 1], HELPER_MKDIR, "unconditional, as the user");
+    let assemble = only_line(&install, "/scripts/assemble.sh\"");
+    assert_eq!(lines[assemble - 1], HELPER_ASSEMBLE, "unconditional");
+    assert_eq!(mkdir + 1, assemble, "the folder is made right before");
+    assert!(build < assemble && assemble < first_root);
+
+    // Checked twice, as the binary is: right after assembling (before
+    // the password is asked for), and on the line before root copies it.
+    let checks = lines_with(&install, HELPER_CHECK);
+    assert_eq!(checks.len(), 2, "{checks:?}");
+    for n in &checks {
+        assert_eq!(lines[n - 1], HELPER_CHECK, "unconditional");
+    }
+    assert!(assemble < checks[0] && checks[0] < first_root);
+    let copy = only_line(&install, HELPER_COPY);
+    assert_eq!(lines[copy - 1], HELPER_COPY);
+    assert_eq!(checks[1] + 1, copy, "checked right before the copy");
+
+    // Temp name, then a rename, as for the binary: after the binary and
+    // before the plist.
+    let rename = only_line(&install, HELPER_RENAME);
+    assert_eq!(lines[rename - 1], HELPER_RENAME);
+    assert_eq!(copy + 1, rename);
+    let bin_rename = only_line(
+        &install,
+        "/usr/bin/sudo /bin/mv -f \"${BIN_TMP}\" \"${BIN_DST}\"",
+    );
+    let plist_copy = only_line(&install, "\"${PLIST_SRC}\" \"${PLIST_TMP}\"");
+    assert!(bin_rename < checks[1] && rename < plist_copy);
+
+    // A stale temp name from an interrupted install is cleared first,
+    // with the other two, in the one root rm.
+    let temps = only_line(&install, "/bin/rm -f \"${BIN_TMP}\"");
+    assert_eq!(lines[temps - 1], INSTALL_TEMPS_RM);
+    assert!(temps < checks[1]);
+
+    // A symlink or a folder at the destination is refused before the
+    // password is asked for (see install_refuses_odd_destinations), and
+    // the summary names the helper first.
+    only_line(&install, "require_file_or_absent \"${HELPER_DST}\"");
+    only_line(
+        &install,
+        "printf 'Uninstall:    sudo %s   (or %s/scripts/uninstall.sh)\\n' \"${HELPER_DST}\" \"${REPO_DIR}\"",
+    );
 }
 
 #[test]
@@ -1366,7 +1555,7 @@ fn install_runs_check_by_full_path_and_fails_with_it() {
         "'Program:      %s\\n' \"${BIN_DST}\"",
         "'Log file:     %s\\n' \"${LOG_FILE}\"",
         "'Health check: sudo %s --check\\n' \"${BIN_DST}\"",
-        "'Uninstall:    %s/scripts/uninstall.sh\\n' \"${REPO_DIR}\"",
+        "'Uninstall:    sudo %s   (or %s/scripts/uninstall.sh)\\n' \"${HELPER_DST}\" \"${REPO_DIR}\"",
     ] {
         assert!(tail.contains(needle), "summary must have {needle}");
     }
@@ -1412,7 +1601,8 @@ fn install_echoes_each_step() {
 }
 
 /// The files the uninstaller removes, as its two lists name them.
-const UNINSTALL_FILES: &str = "\"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\"";
+/// The helper comes last, as in the helper's own list.
+const UNINSTALL_FILES: &str = "\"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\" \"${HELPER_TMP}\" \"${HELPER_DST}\"";
 
 #[test]
 fn uninstall_removes_binary_and_plist_and_keeps_log() {
@@ -2194,11 +2384,67 @@ fn uninstall_never_plans_the_old_location() {
             }
         }
     }
-    // The four new-location files, and only those.
+    // The six new-location files, and only those.
     let uninstall = read(UNINSTALL);
     only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
     only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
     assert!(!uninstall.contains("OLD_BIN"));
+}
+
+#[test]
+fn uninstall_plans_only_new_location_files() {
+    // Review Focus 5: the plan and the removal loop name exactly the six
+    // new-location files, the helper last, and nothing of the old
+    // location (that goes through remove_old_location; DC11).
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let plan = only_line(&uninstall, "plan_removal ");
+    assert_eq!(
+        lines[plan - 1],
+        "plan_removal \"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\" \"${HELPER_TMP}\" \"${HELPER_DST}\""
+    );
+    let list = only_line(&uninstall, "for path in ");
+    assert_eq!(
+        lines[list - 1],
+        "for path in \"${BIN_DST}\" \"${PLIST_DST}\" \"${BIN_TMP}\" \"${PLIST_TMP}\" \"${HELPER_TMP}\" \"${HELPER_DST}\"; do"
+    );
+    for line in [lines[plan - 1], lines[list - 1]] {
+        assert!(!line.contains("OLD_BIN"), "{line}");
+        assert!(
+            line.trim_end_matches("; do").ends_with("\"${HELPER_DST}\""),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn uninstall_forgets_the_receipt_after_removing() {
+    // Like the helper, the source uninstaller forgets the package
+    // receipt, so a package install removed from source leaves none
+    // (spec §1). It comes after the old location is dealt with.
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let calls = call_lines(&uninstall, "forget_receipt");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(lines[calls[0] - 1], "forget_receipt", "unconditional");
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    let done = list
+        + lines[list..]
+            .iter()
+            .position(|l| *l == "done")
+            .expect("end of the removal loop")
+        + 1;
+    let old = call_lines(&uninstall, "remove_old_location");
+    assert_eq!(old.len(), 1);
+    assert!(
+        done < old[0] && old[0] < calls[0],
+        "{done} {old:?} {calls:?}"
+    );
+    // Before the summary.
+    assert!(calls[0] < only_line(&uninstall, "step \"Summary\""));
+    // forget_receipt runs a root command, so it is one of the functions
+    // uninstall_runs_no_root_sequence_before_the_plan keeps after the plan.
+    assert!(rooted_functions(&read(COMMON)).contains(&"forget_receipt".to_owned()));
 }
 
 #[test]
@@ -2340,8 +2586,10 @@ fn readme_covers_the_required_items() {
         "already running",
         // Unsigned local build.
         "not signed",
-        // Uninstall.
+        // Uninstall: the installed helper, and the script for older
+        // source installs that do not have it.
         "./scripts/uninstall.sh",
+        "sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall",
         // The files it installs.
         BINARY_PATH,
         PRODUCTION.log_file,
