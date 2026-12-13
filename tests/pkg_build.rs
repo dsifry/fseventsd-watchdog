@@ -54,8 +54,12 @@ fn install_welcome_pane_covers_spec() {
             "Show All Logs",
             "fseventsd-watchdog:",
             PAGE,
+            "runs as root (with full administrator access)",
+            "search box of the log window",
+            "If the failure came after the old copy was stopped, the watchdog stays stopped until you run the installer again",
         ],
     );
+    assert!(!text.contains("Until you do"));
 }
 
 #[test]
@@ -122,6 +126,9 @@ fn uninstall_panes_cover_spec() {
             "/var/run/fseventsd-watchdog",
             "Login Items",
             "receipt",
+            "started the watchdog by hand",
+            "a second copy",
+            "the background service is stopped",
         ],
     );
 }

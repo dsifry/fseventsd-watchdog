@@ -2,11 +2,11 @@
 <html lang="en"><head><meta charset="utf-8"><title>Done</title>
 <style>body{font-family:-apple-system,Helvetica,sans-serif;font-size:13px;line-height:1.45}code,pre{font-family:Menlo,monospace;font-size:12px}pre{background:#f2f2f2;padding:6px 8px}</style></head><body>
 <h2>fseventsd-watchdog is removed</h2>
-<p>The program, its helper and its launch file are gone, and the watchdog is stopped.</p>
+<p>The program, its helper and its launch file are gone, and the background service is stopped.</p>
 <h3>What is kept, and why</h3>
 <ul>
 <li>The log, <code>/var/log/fseventsd-watchdog.log</code>, so you can still see what the watchdog did.</li>
-<li>The lock folder, <code>/var/run/fseventsd-watchdog</code>, because it belongs to root and a running copy may still be using it. macOS clears it at the next restart.</li>
+<li>The lock folder, <code>/var/run/fseventsd-watchdog</code>. If you ever started the watchdog by hand, it may still be running and using this folder; deleting it could let a second copy run. macOS clears it when you restart.</li>
 </ul>
 <p>The entry under System Settings &gt; General &gt; Login Items &amp; Extensions may stay listed for a while until macOS tidies it. Installer may also keep a receipt for this uninstaller. Both are harmless.</p>
 <p>Help and details: <a href="https://dsifry.github.io/fseventsd-watchdog/">https://dsifry.github.io/fseventsd-watchdog/</a></p>

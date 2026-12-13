@@ -9,11 +9,11 @@
 <li><code>/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall</code>: a helper that removes it again</li>
 <li><code>/Library/LaunchDaemons/local.fseventsd-watchdog.plist</code>: tells macOS to start the program at every boot</li>
 </ul>
-<p>The program runs as root, because only root may restart <code>fseventsd</code>. It starts as soon as the installation finishes.</p>
+<p>The program runs as root (with full administrator access), because only root may restart <code>fseventsd</code>. It starts as soon as the installation finishes.</p>
 <p>macOS will show a &ldquo;Background Items Added&rdquo; notice naming the developer of fseventsd-watchdog. That is expected.</p>
 <p>If fseventsd-watchdog is already installed, this installer will upgrade it in place.</p>
 <h3>If Installer says the installation failed</h3>
 <p>Open System Settings &gt; General &gt; Login Items &amp; Extensions and turn on fseventsd-watchdog if you turned it off. Then open this installer again.</p>
-<p>To see the reason, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo; in its menu, and search for <code>fseventsd-watchdog:</code>. Fix what that line says and run the installer again. Until you do, the watchdog stays stopped.</p>
+<p>To see the reason, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo; in its menu, and type <code>fseventsd-watchdog:</code> in the search box of the log window. Fix what that line says and run the installer again. If the failure came after the old copy was stopped, the watchdog stays stopped until you run the installer again.</p>
 <p>Help and details: <a href="https://dsifry.github.io/fseventsd-watchdog/">https://dsifry.github.io/fseventsd-watchdog/</a></p>
 </body></html>
