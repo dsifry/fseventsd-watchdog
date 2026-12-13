@@ -4,7 +4,7 @@
     <welcome file="welcome.html" mime-type="text/html"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
-    <volume-check script="true">
+    <volume-check>
         <allowed-os-versions>
             <os-version min="15.0"/>
         </allowed-os-versions>

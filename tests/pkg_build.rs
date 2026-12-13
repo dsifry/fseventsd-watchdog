@@ -147,13 +147,14 @@ fn uninstall_panes_cover_spec() {
 }
 
 /// Apple's Distribution XML Reference allows `allowed-os-versions` only
-/// inside `volume-check`, whose `script` attribute is required
-/// (CodeRabbit PR #5). `text` must hold exactly one such block, with
-/// the `os-version` minimum inside it, and no `allowed-os-versions`
-/// anywhere else.
+/// inside `volume-check` (CodeRabbit PR #5). The block is the form
+/// `productbuild --synthesize` emits for a 15.0 minimum: a plain
+/// `<volume-check>` with no `script` attribute (Bugbot PR #5). `text`
+/// must hold exactly one such block, with the `os-version` minimum
+/// inside it, and no `allowed-os-versions` anywhere else.
 fn assert_os_check_in_volume_check(name: &str, text: &str) {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let block = "<volume-check script=\"true\"> <allowed-os-versions> \
+    let block = "<volume-check> <allowed-os-versions> \
                  <os-version min=\"15.0\"/> </allowed-os-versions> </volume-check>";
     assert_eq!(
         flat.matches(block).count(),
@@ -169,6 +170,10 @@ fn assert_os_check_in_volume_check(name: &str, text: &str) {
         flat.matches("<volume-check").count(),
         1,
         "{name}: one volume-check"
+    );
+    assert!(
+        !flat.contains("script=\"true\"") && !flat.contains("<volume-check script"),
+        "{name}: volume-check carries a script attribute"
     );
 }
 

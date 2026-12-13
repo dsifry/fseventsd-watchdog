@@ -1126,6 +1126,60 @@ fn publish_makes_a_draft_from_the_annotated_tag() {
     assert!(run_index(publish, "git tag -l") < run_index(publish, "gh release create"));
 }
 
+/// Runs the notes step's check (every line after the `git tag` line that
+/// writes the file) on a notes file holding `notes`, as the user, with
+/// an empty environment and a PATH holding only `grep`.
+fn check_notes(notes: &str, case: usize) -> (Option<i32>, String) {
+    support::assert_not_root();
+    let run = step_running(&release()["jobs"]["publish"], "git tag -l")["run"]
+        .as_str()
+        .expect("notes step run")
+        .to_string();
+    let (first, check) = run.split_once('\n').expect("notes step has a check");
+    assert!(first.starts_with("git tag -l "), "{first}");
+    let dir = std::env::temp_dir().join(format!("fsw-release-notes-{}-{case}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("path");
+    std::fs::create_dir_all(&path).expect("scratch dir");
+    std::os::unix::fs::symlink("/usr/bin/grep", path.join("grep")).expect("grep link");
+    std::fs::write(dir.join("notes.md"), notes).expect("notes file");
+    let result = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", check])
+        .env_clear()
+        .env("PATH", &path)
+        .env("TAG", "v0.2.0")
+        .env("RUNNER_TEMP", &dir)
+        .output()
+        .expect("run bash");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        result.status.code(),
+        String::from_utf8_lossy(&result.stderr).into_owned(),
+    )
+}
+
+/// `git tag -l --format='%(contents)'` prints a newline even for an
+/// empty annotated-tag message, so a blank notes file must fail too
+/// (Bugbot PR #5).
+#[test]
+fn notes_step_rejects_blank_messages() {
+    let empty = "fseventsd-watchdog: tag v0.2.0 has an empty message; it is the release notes\n";
+    for (case, notes) in ["", "\n", " \n\t\n"].iter().enumerate() {
+        assert_eq!(
+            check_notes(notes, case),
+            (Some(1), empty.to_string()),
+            "{notes:?}"
+        );
+    }
+    for (case, notes) in ["Notes\n", "\n- fix\n"].iter().enumerate() {
+        assert_eq!(
+            check_notes(notes, 10 + case),
+            (Some(0), String::new()),
+            "{notes:?}"
+        );
+    }
+}
+
 // ---- docs/RELEASING.md (spec §6 RELEASING list, DC10, decision 14 A) ----
 
 const RELEASING: &str = "docs/RELEASING.md";

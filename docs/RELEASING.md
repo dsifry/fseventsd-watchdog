@@ -393,7 +393,7 @@ come from the workflow:
 | `notarization of … ended with status …` | The step printed Apple's notarization log (`notarytool log`) right above this line. Fix what it names. "Team is not yet configured for notarization" means the team is not yet set up for notarization; waiting alone often does not fix it. Contact Apple Developer Programs Support (Development and Technical), then try again after they confirm. |
 | `the universal binary has architectures: …` | The build did not produce both `arm64` and `x86_64`; check `rust-toolchain.toml` lists both targets. |
 | `tag … no longer points at …` | The tag was moved after the push. Delete it and tag the intended commit again. |
-| `tag … has an empty message; it is the release notes` | Delete the draft if one exists and the tag; create the tag again with `git tag -a` and a message. |
+| `tag … has an empty message; it is the release notes` | The message is empty or blank. Delete the draft if one exists and the tag; create the tag again with `git tag -a` and a message. |
 | `the package contains AppleDouble ._ entries` | The package build picked up `._` files; fix `scripts/build-pkg.sh` or its inputs by pull request. |
 | `the signed binary lacks the hardened runtime flag` | The App identity or `codesign` step is wrong; check `DEVELOPER_ID_APP_NAME`. |
 | `… is not signed by team …` | `DEVELOPER_TEAM_ID` or `DEVELOPER_ID_INSTALLER_NAME` is wrong. |
@@ -424,8 +424,8 @@ by pull request and wait for CI on `main` first.
    certificates, the notary key or the signing steps changed.
 
 4. **Write the release notes and create the annotated tag.** The tag's
-   message becomes the release notes; an empty message fails the
-   `publish` job.
+   message becomes the release notes; an empty or blank message (only
+   spaces or newlines) fails the `publish` job.
 
    ```sh
    git switch main

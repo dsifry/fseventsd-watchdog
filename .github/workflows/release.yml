@@ -412,7 +412,7 @@ jobs:
           TAG: ${{ needs.build.outputs.tag }}
         run: |
           git tag -l --format='%(contents)' "$TAG" > "$RUNNER_TEMP/notes.md"
-          if [ ! -s "$RUNNER_TEMP/notes.md" ]; then
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
             echo "fseventsd-watchdog: tag ${TAG} has an empty message; it is the release notes" >&2
             exit 1
           fi
