@@ -107,6 +107,10 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   artifacts for 7 days; any other tag shape stops before the signing keys are touched; the user
   deletes the trial tag afterwards. — user: "10B", then "A yes that is right" to this restatement
 
+- DC11. During uninstall, an old `/usr/local/libexec` copy whose folder fails the root-only check is
+  skipped with a message and the uninstall finishes; it is never part of the all-or-nothing
+  removal plan. — user: "13A" (Decision 13, 2026-12-12)
+
 ### Unconfirmed (agent proposals; reviewers may question these)
 
 - DA-1. Package identifier and code-signing identifier `io.github.dsifry.fseventsd-watchdog`
@@ -146,8 +150,10 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
 - `scripts/install.sh` also installs the uninstall helper
   `/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall` (§4) with the same temp-name, `mv`
   and folder-check rules, so both routes install the same three files (D-G6).
-- `scripts/uninstall.sh` removes the new and old binary locations, the helper, plist and temps
-  (each planned only if its parent chain passes the check); keeps log and lock as today; and, like
+- `scripts/uninstall.sh` removes the new-location binary, the helper, plist and temps (each
+  planned only if its parent chain passes the check, otherwise the uninstall refuses), and the old
+  location only through the §1 old-location rule (removed if safe, otherwise left with a message;
+  DC11); keeps log and lock as today; and, like
   the helper, runs `pkgutil --forget io.github.dsifry.fseventsd-watchdog` (ignoring "no receipt"),
   so a package install removed from source leaves no stale receipt.
 - README, plist comment and `tests/scripts.rs` path checks follow.
@@ -257,7 +263,8 @@ The user chose the package route ("signed .pkg on GitHub Releases, CI-built", co
   - Refuses unless EUID is 0: "fseventsd-watchdog: run this with sudo, for example
     `sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall`."
   - In `--package` mode, acts only if the volume is `/` (else exit 1, as §3).
-  - `plan_removal` of the binary (new and old locations), plist, temps and the helper itself;
+  - `plan_removal` of the binary, plist, temps and the helper itself (new location only; the old
+    location goes through the §1 old-location rule, DC11);
     `stop_job`; remove planned files, **the helper last** (unlink is safe while bash reads the open
     file; a comment says so); `pkgutil --forget io.github.dsifry.fseventsd-watchdog` (ignore "no
     receipt"); keep log and lock; print what was removed and what was kept and why.
