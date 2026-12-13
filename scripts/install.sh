@@ -20,35 +20,24 @@
 # Every system tool is called by its absolute path, so nothing in your
 # PATH can stand in for it. The one exception is cargo, which lives in
 # your home directory and only ever runs as you.
+#
+# The steps that need root (checking folders, stopping and starting the
+# job) are in pkg/lib/common.sh, shared with the uninstaller and the
+# installer package; this script loads it from the repository.
 
 set -euo pipefail
 unset CDPATH
 
-# These must match src/config.rs and the plist; tests/scripts.rs checks.
-readonly LABEL="local.fseventsd-watchdog"
-# The folder above BIN_DIR. A Mac on which nothing was ever installed
-# there may not have it yet.
+# The folder above BIN_DIR (see pkg/lib/common.sh). A Mac on which
+# nothing was ever installed there may not have it yet.
 readonly USR_LOCAL="/usr/local"
-readonly BIN_DIR="/usr/local/libexec"
-readonly BIN_DST="/usr/local/libexec/fseventsd-watchdog"
-readonly BIN_TMP="/usr/local/libexec/.fseventsd-watchdog.new"
-readonly PLIST_DIR="/Library/LaunchDaemons"
-readonly PLIST_DST="/Library/LaunchDaemons/local.fseventsd-watchdog.plist"
-readonly PLIST_TMP="/Library/LaunchDaemons/.local.fseventsd-watchdog.new"
-readonly LOG_FILE="/var/log/fseventsd-watchdog.log"
-
-# How long to wait for the old job to go away. launchd gives it 60 s
-# (ExitTimeOut in the plist) before killing it.
-readonly UNLOAD_WAIT_SECONDS=70
-# How long to wait for the new job's first log line.
-readonly START_WAIT_SECONDS=10
-
-# The exit status of "launchctl print" for a job launchd does not know.
-# (For a loaded job it is 0.)
-readonly LAUNCHCTL_NO_SUCH_JOB=113
 
 # How require_root_only_dir ends each of its refusals.
 readonly REFUSAL="refusing to install"
+# How an error asks you to try again.
+readonly AGAIN="run this again"
+# The prefix of every command in pkg/lib/common.sh that needs root.
+readonly AS_ROOT="/usr/bin/sudo"
 
 # Prints a step heading.
 step() {
@@ -61,125 +50,14 @@ die() {
   exit 1
 }
 
-# What launchd last said about the watchdog job; query_job sets both.
-# job_state is "loaded", "absent" (launchd does not know the job), or
-# "unknown" (launchctl failed in some other way, so there is no answer).
-# launchctl_status is the exit status launchctl gave.
-job_state="unknown"
-launchctl_status=0
-
-# Asks launchd about the watchdog job. Needs no root. Only status 0
-# means loaded and only status 113 means absent. Any other status is no
-# answer at all, and is never taken for "absent": the job may well be
-# loaded. Callers read job_state; this function itself always succeeds.
-query_job() {
-  job_state="unknown"
-  launchctl_status=0
-  /bin/launchctl print "system/${LABEL}" >/dev/null 2>&1 || launchctl_status="$?"
-  case "${launchctl_status}" in
-    0) job_state="loaded" ;;
-    "${LAUNCHCTL_NO_SUCH_JOB}") job_state="absent" ;;
-    *) job_state="unknown" ;;
-  esac
-}
-
-# True if launchd has the job loaded, false if launchd does not know
-# it. Stops the script if launchd gave no clear answer. The argument is
-# a sentence for that error, saying what has and has not been changed.
-job_loaded_or_die() {
-  query_job
-  case "${job_state}" in
-    loaded) return 0 ;;
-    absent) return 1 ;;
-  esac
-  die "cannot tell whether the watchdog is loaded: /bin/launchctl print system/${LABEL} failed with status ${launchctl_status} (0 means loaded, ${LAUNCHCTL_NO_SUCH_JOB} means not loaded). ${1} Run this again."
-}
-
-# Waits until launchd says it does not know the job. While the job is
-# loaded, or launchd gives no clear answer, it asks again once a second.
-# Fails if launchd has not said so after UNLOAD_WAIT_SECONDS; job_state
-# then holds the last answer.
-wait_until_unloaded() {
-  local tries="${UNLOAD_WAIT_SECONDS}"
-  while :; do
-    query_job
-    if [ "${job_state}" = "absent" ]; then
-      return 0
-    fi
-    if [ "${tries}" -le 0 ]; then
-      return 1
-    fi
-    tries="$((tries - 1))"
-    /bin/sleep 1
-  done
-}
-
-# Stops the script after wait_until_unloaded gave up, and says why: the
-# job is still loaded, or launchd never gave a clear answer. The
-# argument says what was left alone.
-die_not_unloaded() {
-  if [ "${job_state}" = "loaded" ]; then
-    die "the watchdog is still loaded after ${UNLOAD_WAIT_SECONDS} s; ${1}"
-  fi
-  die "cannot tell whether the watchdog has stopped: after ${UNLOAD_WAIT_SECONDS} s /bin/launchctl print system/${LABEL} still fails with status ${launchctl_status} (0 means loaded, ${LAUNCHCTL_NO_SUCH_JOB} means not loaded); ${1}. Run this again."
-}
-
-# Stops the script unless the directory can be changed by root only:
-# a real directory (not a symlink), owned by root, not writable by its
-# group or by everyone, and with no access-control entry that allows
-# anything. If someone else could write here, they could swap the file
-# that root is about to put in place or remove. Each refusal ends with
-# REFUSAL. (scripts/install.sh and scripts/uninstall.sh have the same
-# function, word for word; tests/scripts.rs checks.)
-require_root_only_dir() {
-  local dir="${1}"
-  local info owner mode kind listing
-  info="$(/usr/bin/stat -f '%u %Lp %HT' "${dir}")" || die "cannot inspect ${dir}; ${REFUSAL}"
-  read -r owner mode kind <<<"${info}"
-  [ "${kind}" = "Directory" ] || die "${dir} is not a plain directory (it is: ${kind}); ${REFUSAL}"
-  [ "${owner}" = "0" ] || die "${dir} is not owned by root (owner uid ${owner}); ${REFUSAL}"
-  case "${mode}" in
-    [0-7][0-7][0-7]) ;;
-    *) die "cannot read the permissions of ${dir} (got '${mode}'); ${REFUSAL}" ;;
-  esac
-  case "${mode}" in
-    ?[2367]? | ??[2367]) die "${dir} is writable by its group or by everyone (mode ${mode}); ${REFUSAL}" ;;
-  esac
-  listing="$(/bin/ls -lde "${dir}")" || die "cannot list ${dir}; ${REFUSAL}"
-  case "${listing}" in
-    *" allow "*) die "${dir} has an access-control entry that allows other users in; ${REFUSAL}" ;;
-  esac
-}
-
-# Stops the script if the path exists but is not an ordinary file. A
-# symlink or a directory there would make the final move do something
-# other than replace a file.
-require_file_or_absent() {
-  local path="${1}"
-  if [ -L "${path}" ]; then
-    die "${path} is a symlink; remove it yourself and run this again"
-  fi
-  if [ -e "${path}" ] && [ ! -f "${path}" ]; then
-    die "${path} exists and is not an ordinary file; remove it yourself and run this again"
-  fi
-}
-
-# Stops the script unless the path is an ordinary file and not a
-# symlink. Root copies two files out of this repository (the program and
-# the launchd job file); it must copy the file that was built and
-# checked, never whatever a link in the repository points at.
-require_plain_file() {
-  local path="${1}"
-  if [ -L "${path}" ]; then
-    die "${path} is a symlink; refusing to install it"
-  fi
-  if [ ! -f "${path}" ]; then
-    die "${path} is missing or is not an ordinary file; refusing to install it"
-  fi
+# Stops the script when the old job could not be shown to be stopped.
+# Here that is an ordinary error.
+fail_closed() {
+  die "${1}"
 }
 
 # Set to 1 from just before the old watchdog is stopped until the new
-# one is started.
+# one is started and its start line waited for.
 changing=0
 
 # Runs when the script ends, also after Control-C. If it stopped
@@ -233,6 +111,11 @@ readonly BUILT="${REPO_DIR}/target/release/fseventsd-watchdog"
 readonly PLIST_SRC="${REPO_DIR}/launchd/local.fseventsd-watchdog.plist"
 
 [ -f "${REPO_DIR}/Cargo.toml" ] || die "${REPO_DIR} does not look like the fseventsd-watchdog repository"
+
+# The constants and the steps that need root.
+# shellcheck source=pkg/lib/common.sh
+source "${REPO_DIR}/pkg/lib/common.sh"
+
 require_plain_file "${PLIST_SRC}"
 command -v cargo >/dev/null 2>&1 || die "cargo was not found. Install Rust from https://rustup.rs, open a new Terminal window and run this again"
 
@@ -297,22 +180,17 @@ if [ ! -e "${BIN_DIR}" ]; then
 fi
 require_root_only_dir "${BIN_DIR}"
 
+# The old job is stopped by its plist path only if the plist is listed
+# here, which needs every folder above it to pass the check. (Those
+# folders were checked above; this lists the plist if it is there.)
+plan_removal "${PLIST_DST}"
+
 # From here until the new job is started, a failure (or Control-C, for
 # example while waiting for the old job to stop) ends with a plain
 # statement of whether a watchdog is running. If launchd gives no clear
 # answer about the old job, nothing is stopped or replaced.
 changing=1
-if job_loaded_or_die "The installed watchdog was not stopped and no files were replaced."; then
-  step "Stopping the installed watchdog (sudo /bin/launchctl bootout, by plist path)"
-  if [ -f "${PLIST_DST}" ]; then
-    /usr/bin/sudo /bin/launchctl bootout system "${PLIST_DST}" || true
-  fi
-  if job_loaded_or_die "The installed watchdog may have been stopped just now; no files were replaced."; then
-    step "It is still loaded; stopping it by label (system/${LABEL})"
-    /usr/bin/sudo /bin/launchctl bootout "system/${LABEL}" || true
-  fi
-  wait_until_unloaded || die_not_unloaded "no files were replaced"
-fi
+stop_job "The installed watchdog was not stopped and no files were replaced." "The installed watchdog may have been stopped just now; no files were replaced." "no files were replaced"
 
 # Copy to a temporary name first, then rename. The rename swaps the
 # whole file in one step and gives it a new identity on disk; macOS can
@@ -329,30 +207,11 @@ require_plain_file "${PLIST_SRC}"
 /usr/bin/sudo /usr/bin/install -o root -g wheel -m 0644 "${PLIST_SRC}" "${PLIST_TMP}"
 /usr/bin/sudo /bin/mv -f "${PLIST_TMP}" "${PLIST_DST}"
 
-# Count the log's lines now, so that only lines written by the new job
-# count as its start line. (The log is kept across installs.)
-log_lines_before="$(/usr/bin/sudo /usr/bin/awk 'END { print NR }' "${LOG_FILE}" 2>/dev/null)" || log_lines_before=0
-case "${log_lines_before}" in
-  "" | *[!0-9]*) log_lines_before=0 ;;
-esac
-
-step "Starting the watchdog (sudo /bin/launchctl bootstrap system ${PLIST_DST})"
-if ! /usr/bin/sudo /bin/launchctl bootstrap system "${PLIST_DST}"; then
-  die "launchctl bootstrap failed. If macOS showed a Background Items notice, check that the item is turned on in System Settings > General > Login Items & Extensions"
-fi
+# Starts the new job and waits for its start line. Until it is up, a
+# failure still ends with the plain statement from on_exit.
+start_job_and_wait_for_start_line || die "launchctl bootstrap failed. If macOS showed a Background Items notice, check that the item is turned on in System Settings > General > Login Items & Extensions"
 changing=0
 
-step "Waiting up to ${START_WAIT_SECONDS} s for the watchdog's start line in ${LOG_FILE}"
-saw_start=0
-tries="${START_WAIT_SECONDS}"
-while [ "${tries}" -gt 0 ]; do
-  if /usr/bin/sudo /usr/bin/awk -v "skip=${log_lines_before}" 'NR > skip && index($0, " start ") { found = 1 } END { exit !found }' "${LOG_FILE}" 2>/dev/null; then
-    saw_start=1
-    break
-  fi
-  tries="$((tries - 1))"
-  /bin/sleep 1
-done
 if [ "${saw_start}" -eq 1 ]; then
   printf 'started\n'
 else
