@@ -4,11 +4,13 @@
 //! The uninstall helper (`pkg/uninstall-helper.sh`) is a template:
 //! `assemble.sh` puts `pkg/lib/common.sh` in place of its source line and
 //! adds a last line, giving the installed helper (`main "$@"`) and the
-//! uninstall package's postinstall (`main --package "$3"`).
+//! uninstall package's postinstall (`main --package "$3"`). The install
+//! package's `pkg/preinstall.sh` and `pkg/postinstall.sh` are templates
+//! too, each assembled with `main "$3"`.
 //!
 //! The tests run `assemble.sh` (as the user, into scratch folders) and
-//! read what it builds. They never run an assembled file or the template
-//! as a whole (S1). The helper's behaviour is tested through the function
+//! read what it builds. They never run an assembled file or a template
+//! as a whole (S1). The scripts' behaviour is tested through the function
 //! harness (`support::run_functions`), which copies single functions and
 //! replaces every system tool with a fake (S4); order is checked by
 //! reading the lines.
@@ -20,10 +22,13 @@ use std::process::{Command, Output};
 use support::{
     Harness, OddDir, SYSTEM_TOOLS, ShellRun, calls, code_of, constant, defined_functions,
     function_body, function_text, odd_dir_prelude, only_line, read, repo_path, run_functions,
+    run_functions_env,
 };
 
 const ASSEMBLE: &str = "scripts/assemble.sh";
 const HELPER: &str = "pkg/uninstall-helper.sh";
+const PREINSTALL: &str = "pkg/preinstall.sh";
+const POSTINSTALL: &str = "pkg/postinstall.sh";
 const COMMON: &str = "pkg/lib/common.sh";
 
 /// The marker pair `assemble.sh` replaces with `common.sh`.
@@ -112,9 +117,15 @@ fn run_assemble(template: &str, output: &str, last: &str) -> Output {
 /// The helper assembled with `last` into a fresh scratch folder: the
 /// output path and its text.
 fn assembled(name: &str, last: &str) -> (String, String) {
+    assembled_from(HELPER, name, last)
+}
+
+/// `template` assembled with `last` into a fresh scratch folder: the
+/// output path and its text.
+fn assembled_from(template: &str, name: &str, last: &str) -> (String, String) {
     let dir = scratch_dir(name);
     let output = format!("{dir}/out");
-    let run = run_assemble(repo_path(HELPER).to_str().unwrap(), &output, last);
+    let run = run_assemble(repo_path(template).to_str().unwrap(), &output, last);
     assert!(
         run.status.success(),
         "{}",
@@ -455,6 +466,11 @@ fn root_run_files_use_absolute_tools() {
     // The IFS line of the prologue is the one `$'...'` on purpose.
     assert_absolute_tools(HELPER, &read(HELPER), &[PROLOGUE[3]]);
     assert_absolute_tools("assembled helper", &terminal, &[PROLOGUE[3]]);
+    for template in [PREINSTALL, POSTINSTALL] {
+        let (_, text) = assembled_from(template, "tools-install", INSTALL_PKG_LAST);
+        assert_absolute_tools(template, &read(template), &[PROLOGUE[3]]);
+        assert_absolute_tools(template, &text, &[PROLOGUE[3]]);
+    }
 }
 
 /// Runs `tail` with the helper's definitions, the common.sh functions
@@ -1200,13 +1216,19 @@ fn names_next_step(text: &str) -> bool {
 
 #[test]
 fn package_script_messages_name_a_next_step() {
-    for (name, last) in [("uninstall postinstall", PACKAGE_LAST)] {
-        let (_, text) = assembled("messages", last);
+    for (name, template, last) in [
+        ("uninstall postinstall", HELPER, PACKAGE_LAST),
+        ("preinstall", PREINSTALL, INSTALL_PKG_LAST),
+        ("postinstall", POSTINSTALL, INSTALL_PKG_LAST),
+    ] {
+        let (_, text) = assembled_from(template, &format!("messages-{name}"), last);
         let refusal = constant(&text, "REFUSAL");
         assert!(names_next_step(&refusal), "{name}: REFUSAL");
         let agains: Vec<&str> = text
             .lines()
-            .filter_map(|l| l.trim_start().strip_prefix("AGAIN=\""))
+            .map(|l| l.trim_start())
+            .map(|l| l.strip_prefix("readonly ").unwrap_or(l))
+            .filter_map(|l| l.strip_prefix("AGAIN=\""))
             .map(|v| v.strip_suffix('"').expect("quoted"))
             .collect();
         assert!(!agains.is_empty());
@@ -1236,5 +1258,665 @@ fn package_script_messages_name_a_next_step() {
             }
         }
         assert!(checked >= 8, "{name}: only {checked} messages found");
+    }
+}
+
+// The install package's preinstall and postinstall (spec §3). Both are
+// templates assembled with the last line `main "$3"`; like the helper,
+// they are only read and run function by function, never as a whole.
+
+/// The refusal ending of every preinstall folder check.
+const INSTALL_REFUSAL_END: &str = "; it is not safe to install there; see https://dsifry.github.io/fseventsd-watchdog/#install-failed\n";
+
+const INSTALL_FAIL_CLOSED: &str = "fseventsd-watchdog: could not tell whether the running watchdog stopped; restart the Mac and open the installer again.\n";
+
+const VOLUME_REFUSAL: &str = "fseventsd-watchdog: this package installs only on the startup disk; open it again and install on the startup disk.\n";
+
+const BOOTSTRAP_FAILED: &str = "fseventsd-watchdog: macOS did not start the watchdog. If you turned it off in System Settings > General > Login Items & Extensions, turn it on and open this installer again.\n";
+
+const CHECK_WARNING: &str = "fseventsd-watchdog: warning: the health check did not say OK; the watchdog is installed and running, so see https://dsifry.github.io/fseventsd-watchdog/#check for what to do.\n";
+
+/// The health check, run with a clean environment and the constant path.
+const CHECK_COMMAND: &str = "/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin \"${BIN_DST}\" --check 2>&1 | /usr/bin/awk '{ print \"fseventsd-watchdog: check: \" $0 }'";
+
+/// The volume check that starts both scripts' `main`.
+const VOLUME_CHECK: &str = "  if [ \"${1}\" != \"/\" ]; then";
+
+/// `launchctl print` statuses that are no answer (neither 0 nor 113);
+/// the same list as `tests/scripts.rs`.
+const UNCLEAR_STATUSES: &[u8] = &[1, 2, 3, 5, 37, 64, 112, 114, 125, 126, 127, 137, 143, 255];
+
+/// The common.sh functions the preinstall uses, for the harness.
+const PREINSTALL_FUNCTIONS: &[&str] = &[
+    "path_exists",
+    "query_job",
+    "job_loaded_or_die",
+    "wait_until_unloaded",
+    "die_not_unloaded",
+    "require_root_only_dir",
+    "require_root_only_parents",
+    "require_file_or_absent",
+    "plan_removal",
+    "planned",
+    "stop_job",
+];
+
+/// The common.sh functions the postinstall uses, for the harness.
+const POSTINSTALL_FUNCTIONS: &[&str] = &[
+    "path_exists",
+    "require_root_only_dir",
+    "require_root_only_parents",
+    "start_job_and_wait_for_start_line",
+    "remove_old_location",
+];
+
+/// Prints every launchctl call on the way out, even after a `die`, so a
+/// test can tell there was none (`query_job` hides the fake's stderr
+/// record of `print`).
+const LAUNCHCTL_TRAP: &str = r#"trap 'printf "launchctl_log=<%s>\n" "${launchctl_log}"' EXIT"#;
+
+/// Scratch stand-ins for the folders and files the preinstall checks.
+struct InstallTarget {
+    dir: String,
+    bin_dir: String,
+    plist_dir: String,
+    bin: String,
+    helper: String,
+    plist: String,
+}
+
+fn install_target(name: &str) -> InstallTarget {
+    let dir = scratch_dir(name);
+    let bin_dir = format!("{dir}/PrivilegedHelperTools");
+    let plist_dir = format!("{dir}/LaunchDaemons");
+    std::fs::create_dir(&bin_dir).unwrap();
+    std::fs::create_dir(&plist_dir).unwrap();
+    InstallTarget {
+        bin: format!("{bin_dir}/fseventsd-watchdog"),
+        helper: format!("{bin_dir}/fseventsd-watchdog-uninstall"),
+        plist: format!("{plist_dir}/local.fseventsd-watchdog.plist"),
+        bin_dir,
+        plist_dir,
+        dir,
+    }
+}
+
+impl InstallTarget {
+    /// Runs the preinstall's `main` with `volume`, the fake launchctl
+    /// answering `statuses`, and `extra` at the end of the prelude.
+    fn preinstall(&self, volume: &str, statuses: &str, extra: &str) -> ShellRun {
+        let prelude = format!(
+            "readonly BIN_DIR='{}'\nreadonly PLIST_DIR='{}'\nreadonly BIN_DST='{}'\nreadonly HELPER_DST='{}'\nreadonly PLIST_DST='{}'\nreadonly UNLOAD_WAIT_SECONDS=3\nFSW_SCRATCH='{}'\nstatuses=({statuses})\n{extra}",
+            self.bin_dir, self.plist_dir, self.bin, self.helper, self.plist, self.dir
+        );
+        let spec = Harness {
+            defs_from: PREINSTALL,
+            functions: PREINSTALL_FUNCTIONS,
+            from: COMMON,
+            extra: &["check_destinations", "main"],
+            prelude: &prelude,
+        };
+        run_functions_env(
+            &spec,
+            &format!("{LAUNCHCTL_TRAP}\nmain \"${{VOLUME}}\"\necho finished"),
+            &[("VOLUME", volume)],
+        )
+    }
+}
+
+impl Drop for InstallTarget {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Scratch stand-ins for the files the postinstall uses.
+struct Installing {
+    dir: String,
+    bin: String,
+    plist: String,
+    log: String,
+    old_dst: String,
+    old_tmp: String,
+}
+
+fn installing(name: &str) -> Installing {
+    let dir = scratch_dir(name);
+    let file = |n: &str| format!("{dir}/{n}");
+    Installing {
+        bin: file("fseventsd-watchdog"),
+        plist: file("local.fseventsd-watchdog.plist"),
+        log: file("fseventsd-watchdog.log"),
+        old_dst: file("old-fseventsd-watchdog"),
+        old_tmp: file("old-.fseventsd-watchdog.new"),
+        dir,
+    }
+}
+
+impl Installing {
+    /// Runs the postinstall's `main` with `volume` and `extra` at the end
+    /// of the prelude.
+    fn postinstall(&self, volume: &str, extra: &str) -> ShellRun {
+        let prelude = format!(
+            "readonly BIN_DST='{}'\nreadonly PLIST_DST='{}'\nreadonly LOG_FILE='{}'\nreadonly OLD_BIN_DST='{}'\nreadonly OLD_BIN_TMP='{}'\nreadonly START_WAIT_SECONDS=3\nFSW_SCRATCH='{}'\n{extra}",
+            self.bin, self.plist, self.log, self.old_dst, self.old_tmp, self.dir
+        );
+        let spec = Harness {
+            defs_from: POSTINSTALL,
+            functions: POSTINSTALL_FUNCTIONS,
+            from: COMMON,
+            extra: &["main"],
+            prelude: &prelude,
+        };
+        run_functions_env(
+            &spec,
+            &format!("{LAUNCHCTL_TRAP}\nmain \"${{VOLUME}}\"\necho not-reached"),
+            &[("VOLUME", volume)],
+        )
+    }
+
+    /// The postinstall's stdout up to the health check, with the start
+    /// line found and the check passing.
+    fn started(&self) -> String {
+        format!(
+            "fseventsd-watchdog: Starting the watchdog (launchctl bootstrap system {plist})\n\
+             fseventsd-watchdog: Waiting up to 3 s for the watchdog's start line in {log}\n\
+             fseventsd-watchdog: check: env {bin} --check\n",
+            plist = self.plist,
+            log = self.log,
+            bin = self.bin
+        )
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What `LAUNCHCTL_TRAP` prints when launchctl was never called.
+const NO_LAUNCHCTL: &str = "launchctl_log=<>\n";
+
+/// The 0-based index of the one line of `lines` that is exactly `exact`
+/// once trimmed.
+fn line_index(lines: &[&str], exact: &str) -> usize {
+    let found: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].trim() == exact)
+        .collect();
+    assert_eq!(found.len(), 1, "expected one `{exact}` line");
+    found[0]
+}
+
+#[test]
+fn package_scripts_have_prologue_and_prefix() {
+    for template in [PREINSTALL, POSTINSTALL] {
+        let (path, assembled) = assembled_from(template, "prologue-install", INSTALL_PKG_LAST);
+        for (name, text) in [(template, read(template)), ("assembled", assembled)] {
+            let first: Vec<&str> = text.lines().take(6).collect();
+            assert_eq!(first, PROLOGUE, "{template} {name}");
+        }
+        assert_runnable_by_owner(repo_path(template).to_str().unwrap());
+        assert_runnable_by_owner(&path);
+
+        // die, step and fail_closed each print one prefixed line, and
+        // nothing else in the template prints.
+        let text = read(template);
+        for name in ["die", "step", "fail_closed"] {
+            let body = function_body(&text, name);
+            let prints: Vec<&str> = body
+                .lines()
+                .filter(|l| calls(l, "printf") || calls(l, "echo"))
+                .collect();
+            assert_eq!(prints.len(), 1, "{template}: {name}");
+            assert!(
+                prints[0]
+                    .trim_start()
+                    .starts_with("printf 'fseventsd-watchdog: "),
+                "{template}: {name}: {}",
+                prints[0]
+            );
+        }
+        let all_prints = text
+            .lines()
+            .filter(|l| calls(l, "printf") || calls(l, "echo"))
+            .count();
+        assert_eq!(
+            all_prints, 3,
+            "{template}: only die, step and fail_closed print"
+        );
+        assert_eq!(constant(&text, "AS_ROOT"), "", "{template}");
+    }
+    // common.sh prints nothing itself.
+    let common = read(COMMON);
+    assert!(
+        !common
+            .lines()
+            .any(|l| calls(l, "printf") || calls(l, "echo")),
+        "common.sh prints"
+    );
+    // The health check's output is prefixed too.
+    let main = function_body(&read(POSTINSTALL), "main");
+    assert_eq!(main.matches(CHECK_COMMAND).count(), 1, "{main}");
+}
+
+#[test]
+fn preinstall_rejects_other_volumes_before_any_launchctl_rm_or_pkgutil() {
+    // Static: top-level code is only definitions and the last line.
+    let (_, text) = assembled_from(PREINSTALL, "pre-top", INSTALL_PKG_LAST);
+    let (_, post) = assembled_from(POSTINSTALL, "post-top", INSTALL_PKG_LAST);
+    for (name, text) in [("preinstall", &text), ("postinstall", &post)] {
+        let top = top_level_lines(text);
+        let (final_line, rest) = top.split_last().unwrap();
+        assert_eq!(*final_line, INSTALL_PKG_LAST, "{name}");
+        for line in rest {
+            assert!(
+                PROLOGUE[1..].contains(line)
+                    || *line == "{"
+                    || *line == "}"
+                    || is_plain_assignment(line),
+                "{name}: top-level `{line}`"
+            );
+            for arg in ["$1", "$2", "${1", "${2", "$3", "${3", "$@", "$*"] {
+                assert!(!line.contains(arg), "{name}: top-level `{line}`");
+            }
+        }
+    }
+    // In main, the volume check comes first, before any check or stop.
+    let main_body = function_body(&read(PREINSTALL), "main");
+    let main: Vec<&str> = main_body.lines().collect();
+    assert_eq!(main[0], VOLUME_CHECK);
+    let refusal = VOLUME_REFUSAL
+        .strip_prefix("fseventsd-watchdog: ")
+        .unwrap()
+        .trim_end();
+    assert_eq!(main[1].trim(), format!("die \"{refusal}\""));
+    let check = line_index(&main, "check_destinations");
+    let stop = main
+        .iter()
+        .position(|l| l.trim_start().starts_with("stop_job "))
+        .expect("main calls stop_job");
+    assert!(0 < check && check < stop);
+    // The preinstall never removes, starts or touches the receipt.
+    for function in reached_functions(&text, "main") {
+        let body = body_of(&text, &function);
+        for effect in [
+            "/bin/rm",
+            "pkgutil",
+            "bootstrap",
+            "remove_old_location",
+            "forget_receipt",
+        ] {
+            assert!(
+                !body.lines().any(|l| code_of(l).contains(effect)),
+                "preinstall: {function} uses {effect}"
+            );
+        }
+    }
+
+    // Harness: any other volume stops before anything else runs.
+    let target = install_target("pre-volume");
+    for volume in ["/Volumes/Backup", "", "//"] {
+        let run = target.preinstall(volume, "113", "");
+        assert_eq!(run.code, Some(1), "{volume:?}: {run:?}");
+        assert_eq!(run.err, VOLUME_REFUSAL, "{volume:?}");
+        assert_eq!(run.out, NO_LAUNCHCTL, "{volume:?}");
+    }
+    // The startup disk goes on (nothing installed, launchd: absent).
+    let run = target.preinstall("/", "113", "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.out
+            .ends_with("finished\nlaunchctl_log=<launchctl print system/test.label\n>\n"),
+        "{run:?}"
+    );
+}
+
+#[test]
+fn preinstall_refuses_bad_folders_before_stopping() {
+    let target = install_target("pre-folders");
+    let bad: [(Option<&str>, Option<&str>); 6] = [
+        (Some("501 755 Directory"), None),
+        (Some("0 775 Directory"), None),
+        (Some("0 757 Directory"), None),
+        (Some("0 755 Directory"), Some("0: group:staff allow write")),
+        (Some("0 755 Symbolic Link"), None),
+        (None, None),
+    ];
+    for dir in ["/", "/Library", &target.bin_dir, &target.plist_dir] {
+        for (stat, acl) in bad {
+            let odd = OddDir {
+                path: dir,
+                stat,
+                acl,
+            };
+            let run = target.preinstall("/", "0", &odd_dir_prelude(Some(&odd)));
+            assert_eq!(run.code, Some(1), "{dir} {stat:?} {acl:?}: {run:?}");
+            assert!(
+                run.err.ends_with(INSTALL_REFUSAL_END),
+                "{dir} {stat:?} {acl:?}: {run:?}"
+            );
+            assert_eq!(run.out, NO_LAUNCHCTL, "{dir} {stat:?}: {run:?}");
+        }
+    }
+
+    // A missing PrivilegedHelperTools is not checked (the payload
+    // creates it), so even an "odd" answer for it does not stop the
+    // install.
+    std::fs::remove_dir(&target.bin_dir).unwrap();
+    let odd = OddDir {
+        path: &target.bin_dir,
+        stat: Some("501 777 Directory"),
+        acl: None,
+    };
+    let run = target.preinstall("/", "113", &odd_dir_prelude(Some(&odd)));
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        !run.err.contains(&format!("stat {}\n", target.bin_dir)),
+        "{run:?}"
+    );
+    std::fs::create_dir(&target.bin_dir).unwrap();
+
+    // A symlink or a folder where a file goes.
+    for dest in [&target.bin, &target.helper, &target.plist] {
+        for kind in ["symlink", "directory"] {
+            if kind == "symlink" {
+                std::os::unix::fs::symlink(format!("{}/elsewhere", target.dir), dest).unwrap();
+            } else {
+                std::fs::create_dir(dest).unwrap();
+            }
+            let run = target.preinstall("/", "0", "");
+            assert_eq!(run.code, Some(1), "{dest} {kind}: {run:?}");
+            let messages = messages(&run.err);
+            assert_eq!(messages.len(), 1, "{dest} {kind}: {run:?}");
+            assert!(
+                messages[0].starts_with(&format!("fseventsd-watchdog: {dest} "))
+                    && messages[0].ends_with("; remove it yourself and open the installer again"),
+                "{dest} {kind}: {run:?}"
+            );
+            assert_eq!(run.out, NO_LAUNCHCTL, "{dest} {kind}");
+            if kind == "symlink" {
+                std::fs::remove_file(dest).unwrap();
+            } else {
+                std::fs::remove_dir(dest).unwrap();
+            }
+        }
+    }
+
+    // Ordinary files there are fine: the install replaces them.
+    for dest in [&target.bin, &target.helper, &target.plist] {
+        std::fs::write(dest, "x").unwrap();
+    }
+    let run = target.preinstall("/", "113", "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+}
+
+#[test]
+fn preinstall_fails_closed_on_unclear_launchd() {
+    let target = install_target("pre-unclear");
+    std::fs::write(&target.plist, "x").unwrap();
+    for &status in UNCLEAR_STATUSES {
+        let run = target.preinstall("/", &status.to_string(), "");
+        assert_eq!(run.code, Some(1), "{status}: {run:?}");
+        assert_eq!(
+            messages(&run.err).join("\n") + "\n",
+            INSTALL_FAIL_CLOSED,
+            "{status}"
+        );
+        assert!(rm_calls(&run.err).is_empty(), "{status}");
+    }
+    // Loaded, then unclear after the bootout.
+    let run = target.preinstall("/", "0 5", "");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert_eq!(messages(&run.err).join("\n") + "\n", INSTALL_FAIL_CLOSED);
+
+    // Still loaded after UNLOAD_WAIT_SECONDS: stopped by plist path (the
+    // plist is planned), then by label, then given up on.
+    let run = target.preinstall("/", "0", "");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert_eq!(messages(&run.err).join("\n") + "\n", INSTALL_FAIL_CLOSED);
+    assert!(rm_calls(&run.err).is_empty());
+    assert!(
+        run.err
+            .contains(&format!("launchctl bootout system {}\n", target.plist)),
+        "{run:?}"
+    );
+    assert!(
+        run.err.contains("launchctl bootout system/test.label\n"),
+        "{run:?}"
+    );
+
+    // A loaded job that goes away: the preinstall succeeds.
+    let run = target.preinstall("/", "0 0 113", "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(run.out.contains("finished\n"), "{run:?}");
+}
+
+#[test]
+fn postinstall_bootstrap_failure_is_an_error_with_login_items_sentence() {
+    let inst = installing("post-bootstrap");
+    std::fs::write(&inst.old_dst, "old").unwrap();
+    let run = inst.postinstall("/", "BOOTSTRAP_STATUS=5");
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert_eq!(messages(&run.err).join("\n") + "\n", BOOTSTRAP_FAILED);
+    // remove_old_location was not reached.
+    assert!(!run.err.contains("stat "), "{run:?}");
+    assert!(!run.out.contains("old copy"), "{run:?}");
+    assert!(std::path::Path::new(&inst.old_dst).exists());
+    assert!(!run.out.contains("not-reached"));
+}
+
+#[test]
+fn postinstall_check_failure_is_only_a_warning() {
+    let inst = installing("post-warn");
+    // Everything fine: no warning, nothing more.
+    let run = inst.postinstall("/", "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(
+        run.out,
+        format!(
+            "{}launchctl_log=<launchctl bootstrap system {}\n>\n",
+            inst.started(),
+            inst.plist
+        )
+    );
+
+    // The check fails: a warning, and the old copy is still removed.
+    std::fs::write(&inst.old_dst, "old").unwrap();
+    let run = inst.postinstall("/", "CHECK_STATUS=1");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.out.starts_with(&format!(
+            "{}{CHECK_WARNING}fseventsd-watchdog: removing the old copy {}\n",
+            inst.started(),
+            inst.old_dst
+        )),
+        "{run:?}"
+    );
+    assert_eq!(rm_calls(&run.err), [inst.old_dst.as_str()]);
+    assert!(!std::path::Path::new(&inst.old_dst).exists());
+    assert!(!run.out.contains("not-reached"));
+
+    // No start line: a warning, then the check runs anyway.
+    let run = inst.postinstall("/", "START_STATUS=1");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    let warning = format!(
+        "fseventsd-watchdog: warning: no start line appeared in {} within 3 s; it may only be slow, so check it in a minute as https://dsifry.github.io/fseventsd-watchdog/#check shows.\n",
+        inst.log
+    );
+    assert!(
+        run.out.contains(&format!(
+            "{warning}fseventsd-watchdog: check: env {} --check\n",
+            inst.bin
+        )),
+        "{run:?}"
+    );
+    assert!(!run.out.contains(CHECK_WARNING), "{run:?}");
+    assert!(!run.out.contains("not-reached"));
+
+    // Another volume: refused before launchctl.
+    for volume in ["/Volumes/Backup", "", "//"] {
+        let run = inst.postinstall(volume, "");
+        assert_eq!(run.code, Some(1), "{volume:?}: {run:?}");
+        assert_eq!(run.err, VOLUME_REFUSAL, "{volume:?}");
+        assert_eq!(run.out, NO_LAUNCHCTL, "{volume:?}");
+    }
+}
+
+#[test]
+fn postinstall_runs_check_with_clean_env_and_constant_path() {
+    let template = read(POSTINSTALL);
+    let main_body = function_body(&template, "main");
+    let main: Vec<&str> = main_body.lines().collect();
+    assert_eq!(main[0], VOLUME_CHECK);
+    let start = line_index(
+        &main,
+        "start_job_and_wait_for_start_line || die \"macOS did not start the watchdog. If you turned it off in System Settings > General > Login Items & Extensions, turn it on and open this installer again.\"",
+    );
+    let saw = line_index(&main, "if [ \"${saw_start}\" -eq 0 ]; then");
+    let check = line_index(&main, &format!("if ! {CHECK_COMMAND}; then"));
+    let old = line_index(&main, "remove_old_location");
+    assert_eq!(main.last().unwrap().trim(), "exit 0");
+    assert!(0 < start && start < saw && saw < check && check < old);
+    assert_eq!(old + 1, main.len() - 1);
+    // The postinstall never stops the job or forgets the receipt, and
+    // removes only through remove_old_location.
+    let (_, text) = assembled_from(POSTINSTALL, "post-effects", INSTALL_PKG_LAST);
+    for function in reached_functions(&text, "main") {
+        let body = body_of(&text, &function);
+        for effect in ["bootout", "pkgutil", "stop_job", "forget_receipt"] {
+            assert!(
+                !body.lines().any(|l| code_of(l).contains(effect)),
+                "postinstall: {function} uses {effect}"
+            );
+        }
+        let rm = body.lines().any(|l| code_of(l).contains("/bin/rm"));
+        assert_eq!(rm, function == "remove_old_location", "{function}");
+    }
+}
+
+/// The one line of `common.sh` with a `${3}`: `stop_job`'s own third
+/// argument, not the volume.
+const STOP_JOB_THIRD_ARG: &str = "    wait_until_unloaded || die_not_unloaded \"${3}\"";
+
+#[test]
+fn root_run_files_use_constant_paths_only() {
+    let forms = [
+        (
+            INSTALL_PKG_LAST,
+            assembled_from(PREINSTALL, "const-pre", INSTALL_PKG_LAST).1,
+        ),
+        (
+            INSTALL_PKG_LAST,
+            assembled_from(POSTINSTALL, "const-post", INSTALL_PKG_LAST).1,
+        ),
+        (TERMINAL_LAST, assembled("const-terminal", TERMINAL_LAST).1),
+        (PACKAGE_LAST, assembled("const-package", PACKAGE_LAST).1),
+    ];
+    for (last, text) in &forms {
+        for (_, name) in defined_functions(text) {
+            for line in body_of(text, &name).lines() {
+                let code = code_of(line);
+                for needle in ["$0", "BASH_SOURCE", "dirname", "INSTALLER_"] {
+                    assert!(!code.contains(needle), "{name}: {line}");
+                }
+            }
+        }
+        // The volume ($3) is named only by the last line, which hands it
+        // to main. The one other `${3}` is stop_job's own argument.
+        let mut third: Vec<&str> = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| l.contains("$3") || l.contains("${3"))
+            .collect();
+        assert_eq!(third.first(), Some(&STOP_JOB_THIRD_ARG), "{last}");
+        third.remove(0);
+        let expected: &[&str] = if last.contains("$3") { &[last] } else { &[] };
+        assert_eq!(third, expected, "{last}");
+        assert_eq!(text.lines().last(), Some(*last));
+    }
+    // In the install scripts, the volume (main's $1) is only compared.
+    for template in [PREINSTALL, POSTINSTALL] {
+        let main = function_body(&read(template), "main");
+        let uses: Vec<&str> = main
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| {
+                l.contains("${1") || l.contains("$1") || l.contains("$@") || l.contains("$*")
+            })
+            .collect();
+        assert_eq!(uses, [VOLUME_CHECK], "{template}");
+    }
+}
+
+#[test]
+fn package_scripts_pass_shellcheck() {
+    let (pre, _) = assembled_from(PREINSTALL, "shellcheck-pre", INSTALL_PKG_LAST);
+    let (post, _) = assembled_from(POSTINSTALL, "shellcheck-post", INSTALL_PKG_LAST);
+    support::shellcheck(&[PREINSTALL, POSTINSTALL, &pre]);
+    shellcheck_postinstall(&post);
+}
+
+/// The common.sh functions that only `stop_job` reaches. The
+/// postinstall never stops the job, so shellcheck notes them as never
+/// invoked there (SC2329, info); common.sh may not mark them, because
+/// other functions call them (`common_shellcheck_directives_are_pinned`).
+const ONLY_STOP_JOB_REACHES: &[&str] = &[
+    "query_job",
+    "job_loaded_or_die",
+    "wait_until_unloaded",
+    "die_not_unloaded",
+    "planned",
+];
+
+/// Runs shellcheck on the assembled postinstall with the usual options,
+/// and passes it only if every finding is SC2329 on the definition of a
+/// function in `ONLY_STOP_JOB_REACHES`, and each of those is noted (so a
+/// change that makes them reachable shows up here). Skips like
+/// `support::shellcheck`, which the caller has run first.
+fn shellcheck_postinstall(path: &str) {
+    if Command::new("shellcheck")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let out = Command::new("shellcheck")
+        .args(["--shell=bash", "--severity=style", "-x", "--format=gcc"])
+        .arg(path)
+        .current_dir(repo_path(""))
+        .output()
+        .expect("run shellcheck");
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = std::fs::read_to_string(path).unwrap();
+    let defined = defined_functions(&text);
+    let mut noted: Vec<String> = Vec::new();
+    for finding in report.lines() {
+        let rest = finding
+            .strip_prefix(&format!("{path}:"))
+            .unwrap_or_else(|| panic!("{finding}"));
+        let (line, rest) = rest.split_once(':').unwrap();
+        let line: usize = line.parse().unwrap();
+        assert!(
+            rest.starts_with("1: note: ") && rest.ends_with("[SC2329]"),
+            "{finding}"
+        );
+        let name = defined
+            .iter()
+            .find(|(at, _)| *at == line)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_else(|| panic!("{finding}"));
+        assert!(ONLY_STOP_JOB_REACHES.contains(&name.as_str()), "{finding}");
+        noted.push(name);
+    }
+    noted.sort_unstable();
+    let mut expected = ONLY_STOP_JOB_REACHES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(noted, expected, "{report}");
+    // They really are unreachable from main.
+    let reached = reached_functions(&text, "main");
+    for name in ONLY_STOP_JOB_REACHES {
+        assert!(!reached.contains(&name.to_string()), "{name}");
     }
 }
