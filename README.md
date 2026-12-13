@@ -321,14 +321,15 @@ one puts back macOS's normal setting for that folder.
 - `is writable by its group or by everyone`: other users may change
   it. Run `sudo chmod go-w FOLDER`
 - `has an access-control entry that allows other users in`: an extra
-  permission rule lets other users change it. Run `ls -led FOLDER` to
-  list the folder's rules, each with a number in front of it. Find the
-  rule that says `allow` and run `sudo chmod -a# N FOLDER`, with that
-  rule's number in place of `N`. Leave the other rules alone:
-  `group:everyone deny delete`, for example, is one macOS puts there
-  itself. If more than one rule says `allow`, remove them one at a time
-  and run `ls -led FOLDER` again before each, because the numbers
-  change.
+  permission rule lets other users change it. These folders
+  normally have no extra rules, so an `allow` rule was added by other
+  software.
+  Run `ls -led FOLDER` to list the folder's rules, each with a number in
+  front of it. Find the rule that says `allow` and run
+  `sudo chmod -a# N FOLDER`, with that rule's number in place of `N`.
+  Do not remove rules that say `deny`. If more than one rule says
+  `allow`, remove them one at a time and run `ls -led FOLDER` again
+  before each, because the numbers change.
 
 Any other message about a folder (for example, that it is not a plain
 directory): do not change it; open an issue and paste the line.

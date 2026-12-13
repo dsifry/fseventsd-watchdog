@@ -241,12 +241,15 @@ fn unsafe_folder_guidance() {
         assert!(part.contains(message), "the page quotes: {message}");
         assert!(part.contains(fix), "{fix}");
     }
-    // Only the entry that allows is removed: `chmod -N` would also drop
-    // the stock "group:everyone deny delete" entry macOS puts on
-    // /Library, and the refusal only fires on " allow " entries.
+    // Only the entry that allows is removed: the refusal only fires on
+    // " allow " entries, and `chmod -N` would also drop any `deny` entry.
+    // These folders normally have no entries at all (checked on a Mac),
+    // so the page makes no claim about stock entries.
     assert!(part.contains("ls -led FOLDER"), "list the numbered entries");
-    assert!(part.contains("allow"));
+    assert!(part.contains("normally have no extra rules"));
+    assert!(part.contains("Do not remove rules that say <code>deny</code>"));
     assert!(!part.contains("chmod -N"), "never remove every entry");
+    assert!(!part.contains("deny delete"), "no unverified stock entry");
     assert!(part.contains(&format!("{REPO}/issues")));
     assert!(part.contains("not one you recognise"));
     assert!(part.contains("run the installer again"));

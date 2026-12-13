@@ -2724,6 +2724,8 @@ fn readme_covers_the_required_items() {
         "has an access-control entry that allows other users in",
         "ls -led FOLDER",
         "sudo chmod -a# N FOLDER",
+        "normally have no extra rules",
+        "Do not remove rules that say `deny`",
         "open an issue",
         // Updating and uninstall.
         "## Updating",
@@ -2755,8 +2757,10 @@ fn readme_covers_the_required_items() {
     for gone in [
         "/usr/local/libexec/fseventsd-watchdog --check",
         "If `/usr/local`",
-        // Removes every access-control entry, also macOS's own.
+        // Removes every access-control entry, also any `deny` entry.
         "chmod -N",
+        // An unverified claim about stock entries on these folders.
+        "deny delete",
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }
