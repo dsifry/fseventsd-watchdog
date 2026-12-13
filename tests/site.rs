@@ -160,6 +160,11 @@ fn trust_section() {
     assert!(trust.contains("SHA256SUMS"));
     assert!(trust.contains(&format!("{REPO}/actions/workflows/release.yml")));
     assert!(trust.contains("malware"), "notarization is a malware scan");
+    // Browsers may rename a repeated download.
+    assert!(trust.contains("fseventsd-watchdog-1.pkg"));
+    // --ignore-missing is silent about a file it did not check.
+    assert!(trust.contains("--ignore-missing"));
+    assert!(trust.contains("no <code>OK</code> line"));
     let ids = slots(&trust, "team-id");
     // Once in the prose, once in the verify command's expected output.
     assert!(ids.len() >= 2, "{ids:?}");
@@ -205,6 +210,40 @@ fn updating_and_uninstall() {
     assert!(uninstall.contains("scripts/uninstall.sh"));
     assert!(uninstall.contains("/var/log/fseventsd-watchdog.log"));
     assert!(uninstall.contains("/var/run/fseventsd-watchdog"));
+    // A folder-check refusal from the helper or the package points here.
+    assert!(!link_texts(&uninstall, "#unsafe-folder").is_empty());
+    // The Terminal helper prints its errors in Terminal itself.
+    assert!(uninstall.contains("prints its messages in Terminal"));
+}
+
+/// The folder-check refusals in `pkg/lib/common.sh`, as the page quotes
+/// them, with the command that restores macOS's default for each.
+const REFUSALS: &[(&str, &str)] = &[
+    ("is not owned by root", "sudo chown root:wheel"),
+    ("is writable by its group or by everyone", "sudo chmod go-w"),
+    (
+        "has an access-control entry that allows other users in",
+        "sudo chmod -N",
+    ),
+];
+
+#[test]
+fn unsafe_folder_guidance() {
+    let html = page();
+    let common = text(&root().join("pkg/lib/common.sh"));
+    let failed = section(&html, "install-failed");
+    let at = failed
+        .find("<h3 id=\"unsafe-folder\"")
+        .expect("an unsafe-folder part inside #install-failed");
+    let part = &failed[at..];
+    for (message, fix) in REFUSALS {
+        assert!(common.contains(message), "the scripts say: {message}");
+        assert!(part.contains(message), "the page quotes: {message}");
+        assert!(part.contains(fix), "{fix}");
+    }
+    assert!(part.contains(&format!("{REPO}/issues")));
+    assert!(part.contains("not one you recognise"));
+    assert!(part.contains("run the installer again"));
 }
 
 #[test]

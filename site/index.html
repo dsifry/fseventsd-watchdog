@@ -90,6 +90,7 @@
 <h3>Check your download</h3>
 <p>Open Terminal (in Finder, choose Go &gt; Utilities, then open Terminal) and run:</p>
 <pre><code>pkgutil --check-signature ~/Downloads/fseventsd-watchdog.pkg</code></pre>
+<p>If your browser saved the file under another name, such as <code>fseventsd-watchdog-1.pkg</code>, use that name in the commands here.</p>
 <p>The lines that matter look like this (some lines are left out):</p>
 <pre class="output"><code>   Status: signed by a developer certificate issued by Apple for distribution
    Notarization: trusted by the Apple notary service
@@ -101,7 +102,7 @@
 <p>Each release also has a <code>SHA256SUMS</code> file. It checks that your download arrived intact; it does not show who made it (the signature does that). To use it, download <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/SHA256SUMS">SHA256SUMS from the latest release</a> into the same folder as the installer, then run:</p>
 <pre><code>cd ~/Downloads
 shasum -a 256 -c SHA256SUMS --ignore-missing</code></pre>
-<p>It should say <code>fseventsd-watchdog.pkg: OK</code>.</p>
+<p>It must print <code>fseventsd-watchdog.pkg: OK</code>. Because of <code>--ignore-missing</code>, it skips files it cannot find without saying so: no <code>OK</code> line means your file was not checked. If your browser renamed the file, rename it back to <code>fseventsd-watchdog.pkg</code> first.</p>
 <h3>What gets installed</h3>
 <ul>
 <li><code>/Library/PrivilegedHelperTools/fseventsd-watchdog</code>: the program.</li>
@@ -152,9 +153,21 @@ OK
 <ol>
 <li>Open System Settings &gt; General &gt; Login Items &amp; Extensions and turn on fseventsd-watchdog if you turned it off. Then open the installer again.</li>
 <li>If it still fails, find the reason: in Installer, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo; in its menu, and type <code>fseventsd-watchdog:</code> in the search box of the log window.</li>
-<li>Fix what that line says, and open the installer again.</li>
+<li>Fix what that line says, and open the installer again. If the line says a folder is not safe, see <a href="#unsafe-folder">If a folder is not safe</a> below.</li>
 </ol>
 <p>If the failure came after the old copy was stopped, the watchdog stays stopped until you run the installer again.</p>
+<h3 id="unsafe-folder">If a folder is not safe</h3>
+<p>Before it changes anything, the installer (and the uninstaller) checks that only root can change the folders it works in: <code>/</code>, <code>/Library</code>, <code>/Library/LaunchDaemons</code> and <code>/Library/PrivilegedHelperTools</code>. If anyone else could change one of them, they could swap the program that runs as root, so it stops. The line names the folder, for example:</p>
+<pre class="output"><code>fseventsd-watchdog: /Library/LaunchDaemons is writable by its group or by everyone (mode 775); it is not safe to install there; ...</code></pre>
+<p>These folders normally belong to the system, so something else changed them, often other software. If the folder named is not one you recognise from the list above, or you are not sure, do not change it. Instead, <a href="https://github.com/dsifry/fseventsd-watchdog/issues">open an issue on GitHub</a> and paste the line.</p>
+<p>Otherwise, find the message in the line and run the command next to it in Terminal, with the folder from the line in place of <code>FOLDER</code>. Each one puts back macOS's normal setting for that folder.</p>
+<ul>
+<li><code>is not owned by root</code>: the folder belongs to another user. Run <code>sudo chown root:wheel FOLDER</code></li>
+<li><code>is writable by its group or by everyone</code>: other users may change it. Run <code>sudo chmod go-w FOLDER</code></li>
+<li><code>has an access-control entry that allows other users in</code>: an extra permission rule lets other users change it. Run <code>sudo chmod -N FOLDER</code></li>
+</ul>
+<p>Any other message about a folder (for example, that it is not a plain directory): do not change it; open an issue and paste the line.</p>
+<p>Then run the installer again. If the uninstaller stopped, run the uninstaller again.</p>
 </section>
 
 <section aria-labelledby="updating">
@@ -170,7 +183,12 @@ OK
 <p>Either <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/Uninstall-fseventsd-watchdog.pkg">download the uninstaller (Uninstall-fseventsd-watchdog.pkg)</a> and open it, or run this in Terminal:</p>
 <pre><code>sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall</code></pre>
 <p>Either way, it stops the watchdog and removes the program, its helper and its launch file. It is safe to run more than once.</p>
-<p>If the uninstaller fails, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo;, search for <code>fseventsd-watchdog:</code>, follow the next step that line gives, then open the uninstaller again.</p>
+<p>If it fails, it prints a line that starts with <code>fseventsd-watchdog:</code>, says why, and gives the next step. Where to find that line:</p>
+<ul>
+<li>The Terminal command prints its messages in Terminal: read the <code>fseventsd-watchdog:</code> lines there.</li>
+<li>For the uninstall package, choose Window &gt; Installer Log in Installer, pick &ldquo;Show All Logs&rdquo; and search for <code>fseventsd-watchdog:</code>. Then open the uninstaller again.</li>
+<li>If the line says a folder is not safe, see <a href="#unsafe-folder">If a folder is not safe</a>.</li>
+</ul>
 <h3>What is kept, and why</h3>
 <ul>
 <li>The log, <code>/var/log/fseventsd-watchdog.log</code>, so you can still see what the watchdog did. Delete it yourself if you no longer want it.</li>
