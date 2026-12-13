@@ -1,17 +1,22 @@
 //! Checks on the GitHub Actions workflows. They cannot run locally, so
 //! these tests parse the YAML and pin its security-relevant shape:
 //! pinned actions, explicit permissions, no `${{ }}` inside `run:`,
-//! checkouts without stored credentials, and the CI jobs (§7).
+//! checkouts without stored credentials, the CI jobs (§7) and the
+//! release workflow (§6, DC10).
+
+mod support;
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
 const CI: &str = ".github/workflows/ci.yml";
+const RELEASE: &str = ".github/workflows/release.yml";
 
 fn text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -386,4 +391,594 @@ fn ci_builds_an_unsigned_package() {
             "cargo test --locked --test pkg_build",
         ],
     );
+}
+
+// ---------------------------------------------------------------------
+// The release workflow (§6, DC10).
+// ---------------------------------------------------------------------
+
+const TAG_ERROR_TAIL: &str =
+    " is neither a release tag (v1.2.3) nor a trial tag (v1.2.3-dryrun.1); see docs/RELEASING.md\n";
+const IF_SIGNABLE: &str =
+    "needs.build.outputs.kind == 'release' || needs.build.outputs.kind == 'trial'";
+const IF_RELEASE: &str = "needs.build.outputs.kind == 'release'";
+const IF_TRIAL: &str = "needs.build.outputs.kind == 'trial'";
+const TRIAL_LINE: &str = "echo \"Trial run passed: signed and notarized; no release created; delete the tag (see docs/RELEASING.md)\"";
+const REFETCH: &str = "fetch --force origin \"refs/tags/${TAG}:refs/tags/${TAG}\"";
+const REFETCH_HEADER: &str = "git -c \"http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' \"$GH_TOKEN\" | base64)\" fetch --force origin \"refs/tags/${TAG}:refs/tags/${TAG}\"";
+const PACKAGES: [&str; 3] = [
+    "fseventsd-watchdog.pkg",
+    "Uninstall-fseventsd-watchdog.pkg",
+    "SHA256SUMS",
+];
+const SECRETS: [&str; 7] = [
+    "DEVELOPER_ID_APP_P12_BASE64",
+    "DEVELOPER_ID_APP_P12_PASSWORD",
+    "DEVELOPER_ID_INSTALLER_P12_BASE64",
+    "DEVELOPER_ID_INSTALLER_P12_PASSWORD",
+    "NOTARY_KEY_P8_BASE64",
+    "NOTARY_KEY_ID",
+    "NOTARY_ISSUER_ID",
+];
+
+fn release() -> Yaml {
+    load(&root().join(RELEASE))
+}
+
+fn release_text() -> String {
+    text(&root().join(RELEASE))
+}
+
+/// A YAML value written back out as text, for "never mentions" checks.
+fn dump(value: &Yaml) -> String {
+    let mut out = String::new();
+    YamlEmitter::new(&mut out).dump(value).expect("emit YAML");
+    out
+}
+
+/// The index of the first step of `job` whose `run:` contains `needle`.
+fn run_index(job: &Yaml, needle: &str) -> usize {
+    steps(job)
+        .iter()
+        .position(|st| st["run"].as_str().is_some_and(|r| r.contains(needle)))
+        .unwrap_or_else(|| panic!("no step runs {needle:?}"))
+}
+
+/// The first step of `job` whose `run:` contains `needle`.
+fn step_running<'a>(job: &'a Yaml, needle: &str) -> &'a Yaml {
+    &steps(job)[run_index(job, needle)]
+}
+
+/// The steps of `job` that use the action `name` (`owner/repo`).
+fn steps_using<'a>(job: &'a Yaml, name: &str) -> Vec<&'a Yaml> {
+    let prefix = format!("{name}@");
+    steps(job)
+        .iter()
+        .filter(|st| st["uses"].as_str().is_some_and(|u| u.starts_with(&prefix)))
+        .collect()
+}
+
+/// Every string in `value` that contains `needle`, with its key path.
+fn strings_with(
+    value: &Yaml,
+    needle: &str,
+    path: &mut Vec<String>,
+    found: &mut Vec<(Vec<String>, String)>,
+) {
+    match value {
+        Yaml::String(text) if text.contains(needle) => found.push((path.clone(), text.clone())),
+        Yaml::Hash(map) => {
+            for (k, v) in map {
+                let key = k.as_str().map_or_else(|| format!("{k:?}"), str::to_string);
+                assert!(!key.contains(needle), "a key mentions {needle}: {key}");
+                path.push(key);
+                strings_with(v, needle, path, found);
+                path.pop();
+            }
+        }
+        Yaml::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                path.push(i.to_string());
+                strings_with(v, needle, path, found);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mapping_keys(value: &Yaml) -> Vec<String> {
+    value
+        .as_hash()
+        .unwrap_or_else(|| panic!("not a mapping: {value:?}"))
+        .keys()
+        .map(|k| k.as_str().expect("string key").to_string())
+        .collect()
+}
+
+#[test]
+fn release_triggers_only_on_version_tags() {
+    let wf = release();
+    assert_eq!(mapping_keys(&wf["on"]), ["push"]);
+    assert_eq!(mapping_keys(&wf["on"]["push"]), ["tags"]);
+    assert_eq!(wf["on"]["push"]["tags"], Yaml::Array(vec![s("v*.*.*")]));
+    let permissions = wf["permissions"].as_hash().expect("permissions mapping");
+    assert!(permissions.is_empty(), "top-level permissions must be {{}}");
+    let names: Vec<String> = jobs(&wf).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["build", "sign", "publish"]);
+}
+
+#[test]
+fn tag_kind_step_runs_first_and_gates_sign() {
+    let wf = release();
+    let build = &wf["jobs"]["build"];
+    let first = &steps(build)[0];
+    assert_eq!(first["id"], s("tag"));
+    assert_eq!(first["env"]["TAG"], s("${{ github.ref_name }}"));
+    for key in ["kind", "version", "tag"] {
+        assert_eq!(
+            build["outputs"][key],
+            s(&format!("${{{{ steps.tag.outputs.{key} }}}}"))
+        );
+    }
+    assert_eq!(wf["jobs"]["sign"]["needs"], s("build"));
+    assert_eq!(wf["jobs"]["sign"]["if"], s(IF_SIGNABLE));
+    assert_eq!(wf["jobs"]["publish"]["if"], s(IF_RELEASE));
+}
+
+/// What the tag-kind step does with `tag`: exit code, stderr and the
+/// output file. It runs the step's `run:` text only, as the user, with
+/// an empty environment and a PATH that has no programs, so the step
+/// can use shell builtins only.
+fn classify(tag: &str, case: usize) -> (Option<i32>, String, String) {
+    support::assert_not_root();
+    let run = release()["jobs"]["build"]["steps"][0]["run"]
+        .as_str()
+        .expect("tag step run")
+        .to_string();
+    let dir = std::env::temp_dir().join(format!("fsw-release-tag-{}-{case}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let no_programs = dir.join("empty-path");
+    std::fs::create_dir_all(&no_programs).expect("scratch dir");
+    let output = dir.join("github-output");
+    std::fs::write(&output, "").expect("output file");
+    let result = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &run])
+        .env_clear()
+        .env("PATH", &no_programs)
+        .env("TAG", tag)
+        .env("GITHUB_OUTPUT", &output)
+        .output()
+        .expect("run bash");
+    let written = std::fs::read_to_string(&output).expect("read output");
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        result.status.code(),
+        String::from_utf8_lossy(&result.stderr).into_owned(),
+        written,
+    )
+}
+
+#[test]
+fn tag_kind_step_classifies_tags() {
+    let good = [
+        ("v0.2.0", "release", "0.2.0"),
+        ("v0.2.0-dryrun.1", "trial", "0.2.0"),
+        ("v10.20.30-dryrun.12", "trial", "10.20.30"),
+        ("v1.0.0", "release", "1.0.0"),
+    ];
+    for (case, (tag, kind, version)) in good.iter().enumerate() {
+        let (code, stderr, written) = classify(tag, case);
+        assert_eq!(code, Some(0), "{tag}: {stderr}");
+        assert_eq!(stderr, "", "{tag}");
+        assert_eq!(
+            written,
+            format!("kind={kind}\nversion={version}\ntag={tag}\n"),
+            "{tag}"
+        );
+    }
+    let bad = [
+        "v0.2",
+        "v0.2.0.1",
+        "0.2.0",
+        "v0.2.0-rc.1",
+        "v0.2.0-dryrun.",
+        "v0.2.0-dryrun.1x",
+        "v0.2.0\n",
+        "",
+        "v0.2.0-dryrun.1\n",
+        "vX.2.0",
+        "v0.2.0 ",
+    ];
+    for (case, tag) in bad.iter().enumerate() {
+        let (code, stderr, written) = classify(tag, 100 + case);
+        assert_eq!(code, Some(1), "{tag:?}");
+        assert_eq!(
+            stderr,
+            format!("fseventsd-watchdog: tag {tag}{TAG_ERROR_TAIL}"),
+            "{tag:?}"
+        );
+        assert_eq!(written, "", "{tag:?} wrote outputs");
+    }
+}
+
+#[test]
+fn build_job_checks_version_main_ci_and_annotation() {
+    let wf = release();
+    let build = &wf["jobs"]["build"];
+    let checkout = steps_using(build, "actions/checkout");
+    assert_eq!(checkout.len(), 1);
+    assert_eq!(checkout[0]["with"]["fetch-depth"], Yaml::Integer(0));
+    let checks = step_running(build, "merge-base --is-ancestor");
+    let run = checks["run"].as_str().expect("checks run");
+    assert_has(
+        "checks step",
+        run,
+        &[
+            "\"$cargo_version\" != \"$VERSION\"",
+            "git merge-base --is-ancestor \"$SHA\" origin/main",
+            "gh api \"repos/${REPO}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=${SHA}\"",
+            "conclusion == \"success\"",
+            "fseventsd-watchdog: CI on main has not passed for ${SHA}; tag only after CI on main is green, then re-run this workflow",
+            REFETCH_HEADER,
+            "git cat-file -t \"$TAG\"",
+            "\"$(git rev-parse \"refs/tags/${TAG}^{commit}\")\" != \"$SHA\"",
+        ],
+    );
+    let env = &checks["env"];
+    assert_eq!(env["GH_TOKEN"], s("${{ github.token }}"));
+    assert_eq!(env["SHA"], s("${{ github.sha }}"));
+    assert_eq!(env["REPO"], s("${{ github.repository }}"));
+    assert_eq!(env["TAG"], s("${{ steps.tag.outputs.tag }}"));
+    assert_eq!(env["VERSION"], s("${{ steps.tag.outputs.version }}"));
+    // The checks run before anything is built.
+    assert!(run_index(build, "merge-base --is-ancestor") < run_index(build, "cargo build"));
+}
+
+#[test]
+fn build_job_has_read_only_permissions_and_no_secrets() {
+    let wf = release();
+    let build = &wf["jobs"]["build"];
+    assert_eq!(
+        build["permissions"].as_hash().expect("permissions").len(),
+        2
+    );
+    assert_eq!(build["permissions"]["contents"], s("read"));
+    assert_eq!(build["permissions"]["actions"], s("read"));
+    assert!(build["environment"].is_badvalue());
+    assert!(!dump(build).contains("secrets."));
+}
+
+#[test]
+fn release_build_comes_before_cargo_test() {
+    let wf = release();
+    let build = &wf["jobs"]["build"];
+    let test = run_index(build, "cargo test --locked");
+    for needle in [
+        "cargo build --release --locked --target aarch64-apple-darwin",
+        "cargo build --release --locked --target x86_64-apple-darwin",
+        "lipo -create",
+        "\"$archs\" != \"arm64 x86_64\"",
+        "rustup toolchain install",
+    ] {
+        assert!(run_index(build, needle) < test, "{needle} after cargo test");
+    }
+    assert_has(
+        "build job",
+        &runs(build),
+        &["$RUNNER_TEMP/universal/fseventsd-watchdog", "lipo -archs"],
+    );
+    assert_eq!(build["env"]["MACOSX_DEPLOYMENT_TARGET"], s("15.0"));
+    assert_eq!(build["runs-on"], s("macos-26"));
+    assert_eq!(wf["jobs"]["sign"]["runs-on"], s("macos-26"));
+    assert!(run_index(build, "sw_vers") < run_index(build, "merge-base"));
+    run_index(build, "xcodebuild -version");
+}
+
+#[test]
+fn secrets_only_in_sign_step_env() {
+    let wf = release();
+    let mut found = Vec::new();
+    strings_with(&wf, "secrets.", &mut Vec::new(), &mut found);
+    assert_eq!(
+        release_text().matches("secrets.").count(),
+        found.len(),
+        "secrets. appears outside YAML values (a comment?)"
+    );
+    let mut names = Vec::new();
+    for (path, value) in &found {
+        assert_eq!(path.len(), 6, "{path:?}");
+        assert_eq!(
+            [&path[0], &path[1], &path[2], &path[4]],
+            ["jobs", "sign", "steps", "env"],
+            "{path:?}"
+        );
+        let name = &path[5];
+        assert_eq!(value, &format!("${{{{ secrets.{name} }}}}"), "{path:?}");
+        names.push(name.clone());
+    }
+    names.sort();
+    names.dedup();
+    let mut expected: Vec<String> = SECRETS.iter().map(|n| n.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected);
+    assert!(wf["env"].is_badvalue(), "no workflow-level env");
+    for (name, job) in jobs(&wf) {
+        assert!(!dump(&job["env"]).contains("secrets."), "job {name} env");
+    }
+}
+
+#[test]
+fn release_uses_no_caches() {
+    let raw = release_text();
+    for needle in ["actions/cache", "Swatinem/rust-cache", "cache:"] {
+        assert!(!raw.contains(needle), "release.yml mentions {needle}");
+    }
+}
+
+#[test]
+fn sign_never_reads_the_raw_ref() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    assert!(!dump(sign).contains("github.ref"));
+    let mut tags = 0;
+    for step in steps(sign) {
+        if !step["env"]["TAG"].is_badvalue() {
+            tags += 1;
+            assert_eq!(step["env"]["TAG"], s("${{ needs.build.outputs.tag }}"));
+        }
+        if !step["env"]["VERSION"].is_badvalue() {
+            assert_eq!(
+                step["env"]["VERSION"],
+                s("${{ needs.build.outputs.version }}")
+            );
+        }
+    }
+    assert!(tags > 0, "no sign step gets TAG");
+}
+
+#[test]
+fn sign_job_signs_notarizes_and_verifies() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    assert_eq!(sign["environment"], s("release"));
+    assert_eq!(sign["permissions"].as_hash().expect("permissions").len(), 1);
+    assert_eq!(sign["permissions"]["contents"], s("read"));
+    let run = runs(sign);
+    assert_has(
+        "sign job",
+        &run,
+        &[
+            "codesign -s \"$DEVELOPER_ID_APP_NAME\" -f --timestamp -o runtime -i io.github.dsifry.fseventsd-watchdog \"$bin\"",
+            "codesign --verify --strict \"$bin\"",
+            "codesign -dv \"$bin\" 2>&1",
+            "flags=0x10000(runtime)",
+            "xcrun notarytool submit",
+            "--key \"$RUNNER_TEMP/notary.p8\" --key-id \"$NOTARY_KEY_ID\" --issuer \"$NOTARY_ISSUER_ID\"",
+            "--wait --output-format json",
+            "!= \"Accepted\"",
+            "xcrun notarytool log",
+            "xcrun stapler staple",
+            "pkgutil --check-signature",
+            "($DEVELOPER_TEAM_ID)",
+            "xcrun stapler validate",
+            "spctl -a -vv -t install",
+            "*accepted*",
+            "*\"Notarized Developer ID\"*",
+            "pkgutil --expand ",
+            "lsbom -s \"$x/component.pkg/Bom\"",
+            "find \"$x\" \"$y\" -name '._*'",
+            "test ! -e \"$y/uninstall-component.pkg/Bom\"",
+            "test ! -e \"$y/uninstall-component.pkg/Payload\"",
+            "shasum -a 256",
+        ],
+    );
+    assert_eq!(
+        build_pkg_arguments(&run),
+        [
+            "$VERSION",
+            "$RUNNER_TEMP/unsigned/fseventsd-watchdog",
+            "$RUNNER_TEMP/dist",
+            "$DEVELOPER_ID_INSTALLER_NAME",
+        ]
+    );
+    let raw = release_text();
+    assert!(!raw.contains("set -x") && !raw.contains("xtrace"));
+    assert!(sign["uses"].is_badvalue());
+    for u in steps(sign).iter().filter_map(|st| st["uses"].as_str()) {
+        assert!(
+            [
+                "actions/checkout@",
+                "actions/download-artifact@",
+                "actions/upload-artifact@"
+            ]
+            .iter()
+            .any(|p| u.starts_with(p)),
+            "sign uses {u}"
+        );
+    }
+    let checkout = steps_using(sign, "actions/checkout");
+    assert_eq!(checkout.len(), 1);
+    // The step variables come from the `release` environment.
+    let codesign = step_running(sign, "codesign -s");
+    assert_eq!(
+        codesign["env"]["DEVELOPER_ID_APP_NAME"],
+        s("${{ vars.DEVELOPER_ID_APP_NAME }}")
+    );
+    let verify = step_running(sign, "pkgutil --check-signature");
+    assert_eq!(
+        verify["env"]["DEVELOPER_TEAM_ID"],
+        s("${{ vars.DEVELOPER_TEAM_ID }}")
+    );
+    let build_pkg = step_running(sign, "scripts/build-pkg.sh");
+    assert_eq!(
+        build_pkg["env"]["DEVELOPER_ID_INSTALLER_NAME"],
+        s("${{ vars.DEVELOPER_ID_INSTALLER_NAME }}")
+    );
+    // Order: sign the binary, package, notarize, verify.
+    assert!(run_index(sign, "codesign -s") < run_index(sign, "scripts/build-pkg.sh"));
+    assert!(run_index(sign, "scripts/build-pkg.sh") < run_index(sign, "notarytool submit"));
+    assert!(run_index(sign, "notarytool submit") < run_index(sign, "stapler validate"));
+}
+
+#[test]
+fn cleanup_always_deletes_keychain_and_keys() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    let last = steps(sign).last().expect("sign steps");
+    assert_eq!(last["if"], s("always()"));
+    assert_has(
+        "cleanup step",
+        last["run"].as_str().expect("cleanup run"),
+        &[
+            "security delete-keychain \"$RUNNER_TEMP/signing.keychain-db\"",
+            "rm -f \"$RUNNER_TEMP/app.p12\" \"$RUNNER_TEMP/installer.p12\" \"$RUNNER_TEMP/notary.p8\"",
+            "security list-keychains -d user -s",
+            "$RUNNER_TEMP/keychains-before",
+        ],
+    );
+}
+
+#[test]
+fn sign_keychain_setup() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    let step = step_running(sign, "security create-keychain");
+    assert_has(
+        "keychain step",
+        step["run"].as_str().expect("keychain run"),
+        &[
+            "umask 077",
+            "base64 --decode > \"$RUNNER_TEMP/app.p12\"",
+            "base64 --decode > \"$RUNNER_TEMP/installer.p12\"",
+            "base64 --decode > \"$RUNNER_TEMP/notary.p8\"",
+            "openssl rand -hex 24",
+            "-T /usr/bin/codesign -T /usr/bin/productbuild",
+            "security set-key-partition-list -S apple-tool:,apple:",
+            "security list-keychains -d user -s \"$RUNNER_TEMP/signing.keychain-db\"",
+            "> \"$RUNNER_TEMP/keychains-before\"",
+        ],
+    );
+}
+
+#[test]
+fn build_uploads_the_unsigned_binary() {
+    let wf = release();
+    let build = &wf["jobs"]["build"];
+    let test = run_index(build, "cargo test --locked");
+    let upload = steps(build)
+        .iter()
+        .position(|st| {
+            st["uses"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("actions/upload-artifact@"))
+                && st["with"]["name"] == s("unsigned-binary")
+        })
+        .expect("an unsigned-binary upload");
+    assert!(test < upload, "the binary is uploaded before the tests ran");
+    assert_eq!(
+        steps(build)[upload]["with"]["path"],
+        s("${{ runner.temp }}/universal/fseventsd-watchdog")
+    );
+    let sign = &wf["jobs"]["sign"];
+    let downloads = steps_using(sign, "actions/download-artifact");
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0]["with"]["name"], s("unsigned-binary"));
+    assert_eq!(
+        downloads[0]["with"]["path"],
+        s("${{ runner.temp }}/unsigned")
+    );
+}
+
+#[test]
+fn trial_run_uploads_for_7_days_and_creates_no_release() {
+    let wf = release();
+    let sign = &wf["jobs"]["sign"];
+    let uploads = steps_using(sign, "actions/upload-artifact");
+    let trial: Vec<&&Yaml> = uploads
+        .iter()
+        .filter(|st| st["if"] == s(IF_TRIAL))
+        .collect();
+    assert_eq!(trial.len(), 1);
+    assert_eq!(
+        trial[0]["with"]["name"],
+        s("fseventsd-watchdog-${{ needs.build.outputs.tag }}-signed")
+    );
+    assert_eq!(trial[0]["with"]["retention-days"], Yaml::Integer(7));
+    let echo = step_running(sign, TRIAL_LINE);
+    assert_eq!(echo["if"], s(IF_TRIAL));
+
+    let release_upload: Vec<&&Yaml> = uploads
+        .iter()
+        .filter(|st| st["if"] == s(IF_RELEASE))
+        .collect();
+    assert_eq!(release_upload.len(), 1);
+    assert_eq!(release_upload[0]["with"]["name"], s("signed"));
+    let sums = step_running(sign, "> SHA256SUMS");
+    assert_eq!(sums["if"], s(IF_RELEASE));
+    assert_has(
+        "SHA256SUMS step",
+        sums["run"].as_str().expect("sums run"),
+        &["shasum -a 256 fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg > SHA256SUMS"],
+    );
+
+    for name in ["build", "sign"] {
+        let job = &wf["jobs"][name];
+        assert!(!runs(job).contains("gh release"), "{name} runs gh release");
+        for step in steps(job) {
+            if let Some(u) = step["uses"].as_str() {
+                assert!(!u.contains("release"), "{name} uses {u}");
+            }
+        }
+    }
+}
+
+#[test]
+fn publish_makes_a_draft_from_the_annotated_tag() {
+    let wf = release();
+    let publish = &wf["jobs"]["publish"];
+    assert_eq!(publish["needs"], Yaml::Array(vec![s("build"), s("sign")]));
+    assert_eq!(
+        publish["permissions"].as_hash().expect("permissions").len(),
+        1
+    );
+    assert_eq!(publish["permissions"]["contents"], s("write"));
+    assert!(publish["environment"].is_badvalue());
+    assert!(!dump(publish).contains("secrets."));
+    let run = runs(publish);
+    assert_has(
+        "publish job",
+        &run,
+        &[
+            REFETCH,
+            "git tag -l --format='%(contents)' \"$TAG\" > \"$RUNNER_TEMP/notes.md\"",
+            "gh release create \"$TAG\" --draft --verify-tag --notes-file \"$RUNNER_TEMP/notes.md\" --title \"fseventsd-watchdog $VERSION\" fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg SHA256SUMS",
+        ],
+    );
+    for file in PACKAGES {
+        assert!(run.contains(file));
+    }
+    for needle in [REFETCH, "gh release create"] {
+        let step = step_running(publish, needle);
+        assert_eq!(
+            step["env"]["GH_TOKEN"],
+            s("${{ github.token }}"),
+            "{needle}"
+        );
+        assert_eq!(
+            step["env"]["TAG"],
+            s("${{ needs.build.outputs.tag }}"),
+            "{needle}"
+        );
+    }
+    let create = step_running(publish, "gh release create");
+    assert_eq!(
+        create["env"]["VERSION"],
+        s("${{ needs.build.outputs.version }}")
+    );
+    let downloads = steps_using(publish, "actions/download-artifact");
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0]["with"]["name"], s("signed"));
+    assert!(run_index(publish, REFETCH) < run_index(publish, "git tag -l"));
+    assert!(run_index(publish, "git tag -l") < run_index(publish, "gh release create"));
 }
