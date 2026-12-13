@@ -2701,6 +2701,38 @@ fn readme_covers_the_required_items() {
         // The binary's folder, created if missing.
         "/Library/PrivilegedHelperTools",
         "mode 1755",
+        // Install and trust: the package route first, then the source
+        // route, each with its own trust note.
+        "## Install",
+        "releases/latest/download/fseventsd-watchdog.pkg",
+        "first signed release coming soon",
+        "## Build from source",
+        "## Signed and notarized releases",
+        "pkgutil --check-signature",
+        "TEAM-ID-PLACEHOLDER",
+        // A failed install, for the package and for the script.
+        "## If the install fails",
+        "Show All Logs",
+        "fseventsd-watchdog:",
+        "ERROR:",
+        // A folder that is not safe: the three refusals and their fixes,
+        // removing only the access-control entry that allows.
+        "is not owned by root",
+        "sudo chown root:wheel FOLDER",
+        "is writable by its group or by everyone",
+        "sudo chmod go-w FOLDER",
+        "has an access-control entry that allows other users in",
+        "ls -led FOLDER",
+        "sudo chmod -a# N FOLDER",
+        "open an issue",
+        // Updating and uninstall.
+        "## Updating",
+        "--version",
+        "releases.atom",
+        "## Uninstall",
+        "Uninstall-fseventsd-watchdog.pkg",
+        // Licence.
+        "GPL-3.0-or-later",
     ] {
         assert!(readme.contains(needle), "README must mention `{needle}`");
     }
@@ -2723,6 +2755,8 @@ fn readme_covers_the_required_items() {
     for gone in [
         "/usr/local/libexec/fseventsd-watchdog --check",
         "If `/usr/local`",
+        // Removes every access-control entry, also macOS's own.
+        "chmod -N",
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }
@@ -2730,7 +2764,8 @@ fn readme_covers_the_required_items() {
         .lines()
         .filter(|line| line.contains("/usr/local"))
         .collect();
-    assert_eq!(old_mentions.len(), 2, "{old_mentions:?}");
+    // The source upgrade, the package update and the uninstaller.
+    assert_eq!(old_mentions.len(), 3, "{old_mentions:?}");
     for line in old_mentions {
         assert!(line.contains("removes"), "{line}");
     }

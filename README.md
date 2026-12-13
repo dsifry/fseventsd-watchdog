@@ -3,6 +3,43 @@
 A small background program for macOS that restarts `fseventsd` before a
 memory leak in it can stall your Mac.
 
+Project page: <https://dsifry.github.io/fseventsd-watchdog/>
+
+## Install
+
+Download the installer, open it and follow the steps:
+<https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg>
+(macOS 15 or later, Apple silicon and Intel).
+
+**Not yet available: first signed release coming soon.** Until it is
+published, that link does not work; install from the source code
+instead, as described in [Build from source](#build-from-source).
+
+What you will see when you install the package:
+
+1. Open the downloaded `fseventsd-watchdog.pkg`. Installer opens and
+   shows a Welcome page and a Read Me.
+2. Click Continue, then Install. Installer asks for the password of an
+   administrator account on this Mac.
+3. Installer says the installation was successful. The watchdog is
+   already running.
+
+To check the download before you open it, see
+[Signed and notarized releases](#signed-and-notarized-releases).
+
+### The "Background Items Added" notice
+
+After either kind of install, macOS shows a notification titled
+**Background Items Added**. That is the watchdog, and the notice is
+expected. It may appear again after an upgrade. For the package it names
+the developer from the signature; for a copy you built yourself it names
+an item from an unidentified developer.
+
+The same item appears in System Settings, under
+**General → Login Items & Extensions**. If you turn it off there, the
+watchdog stops and does not start again until you turn it back on. To
+install again, turn it back on first.
+
 ## What it does and why
 
 `fseventsd` is the macOS service that tells apps when files change.
@@ -37,18 +74,29 @@ It is careful about it:
 It runs as root, because only root can read `fseventsd`'s memory use
 and restart it. It has no settings and no network access.
 
-## What you need
+If you installed Hixie's fseventsd watchdog, installing this one
+replaces only his launchd file, because both use the same launchd name
+(`local.fseventsd-watchdog`). His script stops running. His other files
+are left alone.
 
-- A Mac. It was built and tested on Apple silicon with macOS 26.
+## Build from source
+
+Use this route if you would rather build the program yourself, or until
+the first signed release is published.
+
+What you need:
+
+- A Mac with macOS 15 or later. It was built and tested on Apple silicon
+  with macOS 26.
 - Rust, to build it. If `cargo --version` does not work in Terminal,
   install Rust from <https://rustup.rs> and open a new Terminal window.
 - An administrator account, because installing needs `sudo`.
 
-## Install
-
-Open the **Terminal** app, go to this folder and run the installer:
+Open the **Terminal** app, go to your copy of the source code and run
+the installer:
 
 ```sh
+git clone https://github.com/dsifry/fseventsd-watchdog.git ~/Developer/fseventsd-watchdog
 cd ~/Developer/fseventsd-watchdog
 ./scripts/install.sh
 ```
@@ -78,7 +126,8 @@ What the installer does, in order. It prints each step as it goes.
 6. Starts the watchdog and waits for its first log line.
 7. Removes an old copy that an earlier version installed, if there is
    one and that is safe (see below).
-8. Runs the health check (see below) and shows the result.
+8. Runs the health check (see [Check that it's working](#check-that-its-working))
+   and shows the result.
 
 If a step fails after the old watchdog was stopped, the installer says
 plainly that the watchdog is not running. If the health check fails, the
@@ -89,6 +138,8 @@ It is safe to run the installer again, for example after you pull a new
 version.
 
 ### What gets installed
+
+Both routes install the same files.
 
 | File | What it is |
 |---|---|
@@ -109,37 +160,83 @@ be an ordinary file, and only root may be able to change the folders
 above it; otherwise it leaves it there, with a message. The old copy is
 not running either way.
 
-### The "Background Items Added" notice
+## Signed and notarized releases
 
-The first time you install, macOS shows a notification titled
-**Background Items Added**, naming an item from an unidentified
-developer. That is the watchdog, and the notice is expected.
+The installer package on the releases page is signed with an Apple
+Developer ID, Team ID `TEAM-ID-PLACEHOLDER`. The signature shows who
+made it and that nobody changed it since. It is also notarized: Apple's
+automated service scanned it for known malware before it was released.
+Notarization is not a review: no one at Apple read the code, and it is
+not an endorsement.
 
-The same item appears in System Settings, under
-**General → Login Items & Extensions**. If you turn it off there, the
-watchdog stops and does not start again until you turn it back on.
+To check your download, run this in Terminal:
 
-### It is not signed
+```sh
+pkgutil --check-signature ~/Downloads/fseventsd-watchdog.pkg
+```
 
-The program is built on your own Mac from the source code in this
-folder. It is not signed or notarized by Apple, which is why macOS calls
-the developer "unidentified". Nothing is downloaded during the install
-other than what `cargo` needs to build (one Rust library, `libc`). You
-are trusting this source code and your own build of it, so read it, or
-have someone you trust read it, before installing a program that runs
-as root.
+If your browser saved the file under another name, such as
+`fseventsd-watchdog-1.pkg`, use that name in the commands here. The
+lines that matter look like this (some lines are left out):
 
-## Check that it is working
+```text
+   Status: signed by a developer certificate issued by Apple for distribution
+   Notarization: trusted by the Apple notary service
+   ...
+    1. Developer ID Installer: DEVELOPER-NAME-PLACEHOLDER (TEAM-ID-PLACEHOLDER)
+```
+
+If the Team ID in brackets is not `TEAM-ID-PLACEHOLDER`, do not open the
+file.
+
+Each installer is built and signed by GitHub Actions from the public
+source; each release run's log lists the SHA-256 of the packages it
+made (see the
+[release workflow runs](https://github.com/dsifry/fseventsd-watchdog/actions/workflows/release.yml);
+GitHub deletes these logs after its retention period). Each release
+also has a `SHA256SUMS` file. It checks that your download arrived
+intact; it does not show who made it (the signature does that).
+Download
+[SHA256SUMS from the latest release](https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/SHA256SUMS)
+into the same folder as the installer, then run:
+
+```sh
+cd ~/Downloads
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+It must print `fseventsd-watchdog.pkg: OK`. Because of
+`--ignore-missing`, it skips files it cannot find without saying so: no
+`OK` line means your file was not checked. If your browser renamed the
+file, rename it back to `fseventsd-watchdog.pkg` first.
+
+### If you build it yourself, it is not signed
+
+A copy built with `./scripts/install.sh` is built on your own Mac from
+the source code in your checkout. It is not signed or notarized by
+Apple, which is why macOS calls the developer "unidentified". Nothing is
+downloaded during the install other than what `cargo` needs to build
+(one Rust library, `libc`). You are trusting this source code and your
+own build of it, so read it, or have someone you trust read it, before
+installing a program that runs as root.
+
+## Check that it's working
+
+Without Terminal: open Activity Monitor (in Applications > Utilities),
+choose View > All Processes, and look for `fseventsd-watchdog` in the
+list.
+
+With Terminal (in Finder, choose Go > Utilities, then open Terminal),
+run:
 
 ```sh
 sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check
 ```
 
-This only reads; it never restarts anything. It prints one line per
-check, each ending in `[OK]` or `[FAIL]`, and a last line that is either
-`OK` or `PROBLEMS:` followed by the checks that failed. A failed check
-has a `hint:` line under it that says what to do. Healthy output looks
-like this:
+Terminal asks for your password. The password is not shown while you
+type it; type it and press Return. The check only reads; it never
+restarts anything. It prints one line per check, each ending in `[OK]`
+or `[FAIL]`. A healthy result ends with `OK`, like this:
 
 ```text
 watchdog job: running pid=400 last_exit=0  [OK]
@@ -152,20 +249,172 @@ last restart: none in log  [OK]
 OK
 ```
 
+If it does not say `OK`, the last line starts with `PROBLEMS:`, and each
+failed check has a `hint:` line under it that says what to do. The
+common ones:
+
+- `turn it on in System Settings → General → Login Items & Extensions, or reinstall`:
+  the watchdog is switched off or not running. Turn it on, or install
+  it again (open the installer package, or run `./scripts/install.sh`).
+- `run with sudo`: put `sudo` in front of the command, as shown above.
+
 Run it:
 
-- after installing (the installer does this for you);
+- after installing (the source installer does this for you);
 - after a macOS update, because an update can change the things the
   watchdog depends on;
 - when the Mac feels slow, to see how much memory `fseventsd` is using
   and whether the watchdog is running.
 
-It needs `sudo`: without it, the footprint check fails with the hint
-`run with sudo`. For more detail under each check, add `--verbose`:
+For more detail under each check, add `--verbose`:
 
 ```sh
 sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check --verbose
 ```
+
+## If the install fails
+
+**The installer package:**
+
+1. Open System Settings > General > Login Items & Extensions and turn on
+   fseventsd-watchdog if you turned it off. Then open the installer
+   again.
+2. If it still fails, find the reason: in Installer, choose
+   Window > Installer Log, pick "Show All Logs" in its menu, and type
+   `fseventsd-watchdog:` in the search box of the log window.
+3. Fix what that line says, and open the installer again. If the line
+   says a folder is not safe, see
+   [If a folder is not safe](#if-a-folder-is-not-safe) below.
+
+**`./scripts/install.sh`:** it prints the reason in Terminal, on a line
+that starts with `ERROR:`. Fix what that line says and run
+`./scripts/install.sh` again. If the line says a folder is not safe (it
+ends `refusing to install`), see below.
+
+Either way, if the failure came after the old copy was stopped, the
+watchdog stays stopped until you run the installer again.
+
+### If a folder is not safe
+
+Before it changes anything, the installer (and the uninstaller) checks
+that only root can change the folders it works in: `/`, `/Library`,
+`/Library/LaunchDaemons` and `/Library/PrivilegedHelperTools`. If anyone
+else could change one of them, they could swap the program that runs as
+root, so it stops. The line names the folder, for example:
+
+```text
+fseventsd-watchdog: /Library/LaunchDaemons is writable by its group or by everyone (mode 775); it is not safe to install there; ...
+```
+
+These folders normally belong to the system, so something else changed
+them, often other software. If the folder named is not one you
+recognise from the list above, or you are not sure, do not change it.
+Instead, [open an issue on GitHub](https://github.com/dsifry/fseventsd-watchdog/issues)
+and paste the line.
+
+Otherwise, find the message in the line and run the command next to it
+in Terminal, with the folder from the line in place of `FOLDER`. Each
+one puts back macOS's normal setting for that folder.
+
+- `is not owned by root`: the folder belongs to another user. Run
+  `sudo chown root:wheel FOLDER`
+- `is writable by its group or by everyone`: other users may change
+  it. Run `sudo chmod go-w FOLDER`
+- `has an access-control entry that allows other users in`: an extra
+  permission rule lets other users change it. Run `ls -led FOLDER` to
+  list the folder's rules, each with a number in front of it. Find the
+  rule that says `allow` and run `sudo chmod -a# N FOLDER`, with that
+  rule's number in place of `N`. Leave the other rules alone:
+  `group:everyone deny delete`, for example, is one macOS puts there
+  itself. If more than one rule says `allow`, remove them one at a time
+  and run `ls -led FOLDER` again before each, because the numbers
+  change.
+
+Any other message about a folder (for example, that it is not a plain
+directory): do not change it; open an issue and paste the line.
+
+Then run the installer again. If the uninstaller stopped, run the
+uninstaller again.
+
+## Updating
+
+To see which version you have, run this in Terminal (no password
+needed):
+
+```sh
+/Library/PrivilegedHelperTools/fseventsd-watchdog --version
+```
+
+Compare it with the newest version on the
+[releases page on GitHub](https://github.com/dsifry/fseventsd-watchdog/releases).
+
+- **Package:** [download the latest installer](https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg)
+  and open it. It upgrades in place. It also replaces a copy you built
+  from the source code, and removes the old copy in `/usr/local/libexec` if that is safe.
+- **Source:** in your checkout, run `git pull`, then `./scripts/install.sh`
+  again.
+
+To hear about new versions, watch the repository's releases on GitHub
+(Watch > Custom > Releases), or subscribe to the releases feed,
+<https://github.com/dsifry/fseventsd-watchdog/releases.atom>, in a feed
+reader.
+
+## Uninstall
+
+Either
+[download the uninstaller (Uninstall-fseventsd-watchdog.pkg)](https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/Uninstall-fseventsd-watchdog.pkg)
+and open it, or run this in Terminal:
+
+```sh
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall
+```
+
+Source installs made before the uninstaller existed do not have that
+file. For those, use the uninstall package, or run the script from your
+checkout (it works for any install, and asks for your password itself):
+
+```sh
+cd ~/Developer/fseventsd-watchdog
+./scripts/uninstall.sh
+```
+
+Whichever you use, it stops the watchdog and removes the program, the
+uninstaller and the launchd job file, and makes macOS forget the
+installer package's receipt if there is one. If an earlier version
+left a copy in `/usr/local/libexec`, it also removes that copy if that
+is safe, as the installer does. It is safe to run more than once.
+
+If it fails, it says why and gives the next step:
+
+- The Terminal commands print their messages in Terminal: read the
+  `fseventsd-watchdog:` line (or, for `./scripts/uninstall.sh`, the
+  `ERROR:` line) there.
+- For the uninstall package, choose Window > Installer Log in Installer,
+  pick "Show All Logs" and search for `fseventsd-watchdog:`. Then open
+  the uninstaller again.
+- If the line says a folder is not safe, see
+  [If a folder is not safe](#if-a-folder-is-not-safe).
+
+Before it stops or removes anything, the uninstaller checks that only
+root can change the folders the files are in (the same check the
+installer makes). If one fails the check, it says which, and stops
+without changing anything.
+
+It keeps two things:
+
+- The log file, `/var/log/fseventsd-watchdog.log`, so you can still see
+  what the watchdog did. Delete it yourself if you no longer want it
+  (`sudo rm /var/log/fseventsd-watchdog.log`).
+- It leaves the lock folder, `/var/run/fseventsd-watchdog/`, where it
+  is. The folder holds one empty file, macOS clears it the next time the
+  Mac starts, and it does not get in the way of installing again. It
+  stays because a copy of the watchdog that you started by hand is not
+  stopped by the uninstaller and still holds the lock; deleting the
+  lock under it would let a second copy start after the next install.
+  If you did start a copy by hand, stop it yourself (Control-C).
+
+When Apple ships a fix for the leak in macOS, you no longer need the
+watchdog. Uninstall it then.
 
 ## Reading the log
 
@@ -235,47 +484,6 @@ running" error, and launchd keeps starting it again until you stop your
 copy (Control-C). So use `--check` to look, and leave the running to
 launchd.
 
-## Uninstall
-
-In Terminal, run the uninstaller that the installer put in place:
-
-```sh
-sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall
-```
-
-Source installs made before the uninstaller existed do not have that
-file. For those, run the script from your checkout instead (it works
-for any install, and asks for your password itself):
-
-```sh
-cd ~/Developer/fseventsd-watchdog
-./scripts/uninstall.sh
-```
-
-Either way, it stops the watchdog and removes the program, the
-uninstaller and the launchd job file, and makes macOS forget the
-installer package's receipt if there is one. If an earlier version
-left a copy in `/usr/local/libexec`, it also removes that copy if that
-is safe, as the installer does. It is safe to run more than once.
-
-It keeps two things:
-
-- The log file, `/var/log/fseventsd-watchdog.log`. It prints the path;
-  delete the file yourself if you do not want it
-  (`sudo rm /var/log/fseventsd-watchdog.log`).
-- It leaves the lock folder, `/var/run/fseventsd-watchdog/`, where it
-  is. The folder holds one empty file, macOS clears it the next time the
-  Mac starts, and it does not get in the way of installing again. It
-  stays because a copy of the watchdog that you started by hand is not
-  stopped by the uninstaller and still holds the lock; deleting the
-  lock under it would let a second copy start after the next install.
-  If you did start a copy by hand, stop it yourself (Control-C).
-
-Before it stops or removes anything, the uninstaller checks that only
-root can change the folders the files are in (the same check the
-installer makes). If one fails the check, it says which, and stops
-without changing anything.
-
 ## For developers
 
 The code is Rust, with `libc` as its only dependency.
@@ -290,3 +498,9 @@ cargo llvm-cov --fail-under-lines 100 --fail-under-functions 100 --fail-under-re
 The tests never use `sudo`, never run the installer and never signal a
 process they did not start. The design is in
 `docs/superpowers/specs/2026-12-09-fseventsd-watchdog-design.md`.
+
+## Licence
+
+fseventsd-watchdog is free software, licensed under the GNU General
+Public License version 3 or later (`GPL-3.0-or-later`); see `LICENSE`.
+This project is not affiliated with Apple.
