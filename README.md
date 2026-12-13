@@ -205,18 +205,21 @@ cd ~/Downloads
 shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
-It must print `fseventsd-watchdog.pkg: OK`. Because of
-`--ignore-missing`, it skips files it cannot find without saying so: no
-`OK` line means your file was not checked. If your browser renamed the
+The line must read `fseventsd-watchdog.pkg: OK`;
+anything else means your file was not checked (for example, `SHA256SUMS: no file was verified` means the installer
+is not in that folder under that name). If your browser renamed the
 file, rename it back to `fseventsd-watchdog.pkg` first.
 
 ### If you build it yourself, it is not signed
 
 A copy built with `./scripts/install.sh` is built on your own Mac from
 the source code in your checkout. It is not signed or notarized by
-Apple, which is why macOS calls the developer "unidentified". Nothing is
-downloaded during the install other than what `cargo` needs to build
-(one Rust library, `libc`). You are trusting this source code and your
+Apple, which is why macOS calls the developer "unidentified". The
+build downloads one Rust library, `libc`. If you installed Rust with
+rustup, the first build also downloads the Rust version this project
+pins in `rust-toolchain.toml` (1.100.1, with its tools and its parts
+for both Apple silicon and Intel), a few hundred megabytes from the
+Rust project. You are trusting this source code and your
 own build of it, so read it, or have someone you trust read it, before
 installing a program that runs as root.
 
@@ -283,16 +286,31 @@ sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check --verbose
    Window > Installer Log, pick "Show All Logs" in its menu, and type
    `fseventsd-watchdog:` in the search box of the log window.
 3. Fix what that line says, and open the installer again. If the line
-   says a folder is not safe, see
+   names a folder and says `it is not safe to install there`, see
    [If a folder is not safe](#if-a-folder-is-not-safe) below.
 
 **`./scripts/install.sh`:** it prints the reason in Terminal, on a line
 that starts with `ERROR:`. Fix what that line says and run
-`./scripts/install.sh` again. If the line says a folder is not safe (it
-ends `refusing to install`), see below.
+`./scripts/install.sh` again. If the line names a folder and ends
+`refusing to install`, see
+[If a folder is not safe](#if-a-folder-is-not-safe) below.
 
 Either way, if the failure came after the old copy was stopped, the
 watchdog stays stopped until you run the installer again.
+
+### If it says an old copy was left in place
+
+Earlier versions installed the program in another folder, and the
+installer removes that old copy when it is safe to. When it is not,
+the installer prints (in Terminal, or in the Installer Log for the
+package) a line like
+`fseventsd-watchdog: left OLD-COPY in place: ...; it is not running, so delete it yourself if you want it gone`,
+with the old copy's path in place of `OLD-COPY`.
+The install itself worked: the new watchdog is installed and running.
+The old copy is harmless, because it is not running. If you recognise
+the path, delete it yourself with `sudo rm` and the path from the line.
+If you are not sure, [open an issue](https://github.com/dsifry/fseventsd-watchdog/issues)
+and paste the line.
 
 ### If a folder is not safe
 
@@ -300,7 +318,10 @@ Before it changes anything, the installer (and the uninstaller) checks
 that only root can change the folders it works in: `/`, `/Library`,
 `/Library/LaunchDaemons` and `/Library/PrivilegedHelperTools`. If anyone
 else could change one of them, they could swap the program that runs as
-root, so it stops. The line names the folder, for example:
+root, so it stops. The line names the folder and says
+`it is not safe to install there` or `refusing to install` (from the
+installers) or `nothing was stopped or removed` (from the
+uninstallers), for example:
 
 ```text
 fseventsd-watchdog: /Library/LaunchDaemons is writable by its group or by everyone (mode 775); it is not safe to install there; ...
@@ -393,8 +414,8 @@ If it fails, it says why and gives the next step:
 - For the uninstall package, choose Window > Installer Log in Installer,
   pick "Show All Logs" and search for `fseventsd-watchdog:`. Then open
   the uninstaller again.
-- If the line says a folder is not safe, see
-  [If a folder is not safe](#if-a-folder-is-not-safe).
+- If the line names a folder and says `nothing was stopped or removed`,
+  see [If a folder is not safe](#if-a-folder-is-not-safe).
 
 Before it stops or removes anything, the uninstaller checks that only
 root can change the folders the files are in (the same check the

@@ -2727,6 +2727,18 @@ fn readme_covers_the_required_items() {
         "normally have no extra rules",
         "Do not remove rules that say `deny`",
         "open an issue",
+        // The cues for a folder refusal quote how the refusals end.
+        "it is not safe to install there",
+        "refusing to install",
+        "nothing was stopped or removed",
+        // An old copy left in place after a successful install.
+        "it is not running, so delete it yourself if you want it gone",
+        "The install itself worked",
+        // shasum: only the exact OK line means the file was checked.
+        "anything else means your file was not checked",
+        // A rustup build first downloads the pinned toolchain.
+        "rust-toolchain.toml",
+        "1.100.1",
         // Updating and uninstall.
         "## Updating",
         "--version",
@@ -2761,6 +2773,11 @@ fn readme_covers_the_required_items() {
         "chmod -N",
         // An unverified claim about stock entries on these folders.
         "deny delete",
+        // Cues that uninstall refusals never match, and claims that
+        // are no longer true.
+        "says a folder is not safe",
+        "without saying so",
+        "other than what `cargo` needs",
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }

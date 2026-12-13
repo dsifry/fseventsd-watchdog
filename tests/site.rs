@@ -164,7 +164,10 @@ fn trust_section() {
     assert!(trust.contains("fseventsd-watchdog-1.pkg"));
     // --ignore-missing is silent about a file it did not check.
     assert!(trust.contains("--ignore-missing"));
-    assert!(trust.contains("no <code>OK</code> line"));
+    // When the file is missing, shasum says "no file was verified" and
+    // fails; only the exact OK line means the file was checked.
+    assert!(trust.contains("anything else means your file was not checked"));
+    assert!(!trust.contains("without saying so"));
     let ids = slots(&trust, "team-id");
     // Once in the prose, once in the verify command's expected output.
     assert!(ids.len() >= 2, "{ids:?}");
@@ -214,7 +217,20 @@ fn updating_and_uninstall() {
     assert!(!link_texts(&uninstall, "#unsafe-folder").is_empty());
     // The Terminal helper prints its errors in Terminal itself.
     assert!(uninstall.contains("prints its messages in Terminal"));
+    // An uninstall refusal never says "not safe"; the cue quotes its
+    // own ending.
+    let helper = text(&root().join("pkg/uninstall-helper.sh"));
+    assert!(helper.contains(UNINSTALL_REFUSAL));
+    assert!(uninstall.contains(UNINSTALL_REFUSAL));
+    assert!(!uninstall.contains("says a folder is not safe"));
 }
+
+/// How the package's folder-check refusals end, in pkg/preinstall.sh.
+const INSTALL_REFUSAL: &str = "it is not safe to install there";
+/// How the uninstallers' folder-check refusals start their ending.
+const UNINSTALL_REFUSAL: &str = "nothing was stopped or removed";
+/// How every "old copy left in place" line in pkg/lib/common.sh ends.
+const OLD_COPY_LEFT: &str = "it is not running, so delete it yourself if you want it gone";
 
 /// The folder-check refusals in `pkg/lib/common.sh`, as the page quotes
 /// them, with the command that restores macOS's default for each.
@@ -267,6 +283,18 @@ fn install_failed_section() {
     ] {
         assert!(failed.contains(needle), "{needle}");
     }
+    // The cue for a folder refusal quotes how the refusals end.
+    let preinstall = text(&root().join("pkg/preinstall.sh"));
+    assert!(preinstall.contains(INSTALL_REFUSAL));
+    assert!(failed.contains(INSTALL_REFUSAL));
+    assert!(failed.contains(UNINSTALL_REFUSAL));
+    assert!(!failed.contains("says a folder is not safe"));
+    // An old copy left in place after a successful install.
+    let common = text(&root().join("pkg/lib/common.sh"));
+    assert!(common.contains(OLD_COPY_LEFT));
+    assert!(failed.contains(OLD_COPY_LEFT));
+    assert!(failed.contains("The install itself worked"));
+    assert!(failed.contains("open an issue"));
 }
 
 #[test]

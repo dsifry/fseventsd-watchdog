@@ -102,7 +102,7 @@
 <p>Each release also has a <code>SHA256SUMS</code> file. It checks that your download arrived intact; it does not show who made it (the signature does that). To use it, download <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/SHA256SUMS">SHA256SUMS from the latest release</a> into the same folder as the installer, then run:</p>
 <pre><code>cd ~/Downloads
 shasum -a 256 -c SHA256SUMS --ignore-missing</code></pre>
-<p>It must print <code>fseventsd-watchdog.pkg: OK</code>. Because of <code>--ignore-missing</code>, it skips files it cannot find without saying so: no <code>OK</code> line means your file was not checked. If your browser renamed the file, rename it back to <code>fseventsd-watchdog.pkg</code> first.</p>
+<p>The line must read <code>fseventsd-watchdog.pkg: OK</code>; anything else means your file was not checked (for example, <code>SHA256SUMS: no file was verified</code> means the installer is not in that folder under that name). If your browser renamed the file, rename it back to <code>fseventsd-watchdog.pkg</code> first.</p>
 <h3>What gets installed</h3>
 <ul>
 <li><code>/Library/PrivilegedHelperTools/fseventsd-watchdog</code>: the program.</li>
@@ -153,11 +153,13 @@ OK
 <ol>
 <li>Open System Settings &gt; General &gt; Login Items &amp; Extensions and turn on fseventsd-watchdog if you turned it off. Then open the installer again.</li>
 <li>If it still fails, find the reason: in Installer, choose Window &gt; Installer Log, pick &ldquo;Show All Logs&rdquo; in its menu, and type <code>fseventsd-watchdog:</code> in the search box of the log window.</li>
-<li>Fix what that line says, and open the installer again. If the line says a folder is not safe, see <a href="#unsafe-folder">If a folder is not safe</a> below.</li>
+<li>Fix what that line says, and open the installer again. If the line names a folder and says <code>it is not safe to install there</code>, see <a href="#unsafe-folder">If a folder is not safe</a> below.</li>
 </ol>
 <p>If the failure came after the old copy was stopped, the watchdog stays stopped until you run the installer again.</p>
+<h3 id="old-copy">If it says an old copy was left in place</h3>
+<p>Earlier versions installed the program in another folder, and the installer removes that old copy when it is safe to. When it is not, the log has a line like <code>fseventsd-watchdog: left OLD-COPY in place: ...; it is not running, so delete it yourself if you want it gone</code>, with the old copy's path in place of <code>OLD-COPY</code>. The install itself worked: the new watchdog is installed and running. The old copy is harmless, because it is not running. If you recognise the path, delete it yourself with <code>sudo rm</code> and the path from the line. If you are not sure, <a href="https://github.com/dsifry/fseventsd-watchdog/issues">open an issue</a> and paste the line.</p>
 <h3 id="unsafe-folder">If a folder is not safe</h3>
-<p>Before it changes anything, the installer (and the uninstaller) checks that only root can change the folders it works in: <code>/</code>, <code>/Library</code>, <code>/Library/LaunchDaemons</code> and <code>/Library/PrivilegedHelperTools</code>. If anyone else could change one of them, they could swap the program that runs as root, so it stops. The line names the folder, for example:</p>
+<p>Before it changes anything, the installer (and the uninstaller) checks that only root can change the folders it works in: <code>/</code>, <code>/Library</code>, <code>/Library/LaunchDaemons</code> and <code>/Library/PrivilegedHelperTools</code>. If anyone else could change one of them, they could swap the program that runs as root, so it stops. The line names the folder and says <code>it is not safe to install there</code> (from the installer) or <code>nothing was stopped or removed</code> (from the uninstaller), for example:</p>
 <pre class="output"><code>fseventsd-watchdog: /Library/LaunchDaemons is writable by its group or by everyone (mode 775); it is not safe to install there; ...</code></pre>
 <p>These folders normally belong to the system, so something else changed them, often other software. If the folder named is not one you recognise from the list above, or you are not sure, do not change it. Instead, <a href="https://github.com/dsifry/fseventsd-watchdog/issues">open an issue on GitHub</a> and paste the line.</p>
 <p>Otherwise, find the message in the line and run the command next to it in Terminal, with the folder from the line in place of <code>FOLDER</code>. Each one puts back macOS's normal setting for that folder.</p>
@@ -187,7 +189,7 @@ OK
 <ul>
 <li>The Terminal command prints its messages in Terminal: read the <code>fseventsd-watchdog:</code> lines there.</li>
 <li>For the uninstall package, choose Window &gt; Installer Log in Installer, pick &ldquo;Show All Logs&rdquo; and search for <code>fseventsd-watchdog:</code>. Then open the uninstaller again.</li>
-<li>If the line says a folder is not safe, see <a href="#unsafe-folder">If a folder is not safe</a>.</li>
+<li>If the line names a folder and says <code>nothing was stopped or removed</code>, see <a href="#unsafe-folder">If a folder is not safe</a>.</li>
 </ul>
 <h3>What is kept, and why</h3>
 <ul>
