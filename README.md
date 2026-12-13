@@ -62,19 +62,23 @@ with `sudo` (run it as yourself; it asks for `sudo` when it needs it).
 What the installer does, in order. It prints each step as it goes.
 
 1. Makes `sudo` forget any password it still remembers from earlier,
-   then builds the program as you, with `cargo build --release`. That
-   way nothing that runs during the build can act as root. If the build
+   then builds the program as you, with `cargo build --release`, and
+   assembles the uninstaller as you (`scripts/assemble.sh`). That way
+   nothing that runs during the build can act as root. If the build
    fails it stops here, before asking for your password.
 2. Checks that the two install folders, and every folder above them,
    can be changed by root only. If anyone else could write there, they
    could swap the program that root runs, so the installer refuses.
 3. Asks for your password.
 4. Stops the watchdog if one is already installed.
-5. Copies the program and the launchd job file into place, owned by
-   root. It only copies the program this run just built, and it refuses
-   if either file in the repository is a symlink.
+5. Copies three files into place, owned by root: the program, the
+   launchd job file and the uninstaller. It only copies the program and
+   the uninstaller this run just built, and it refuses if any of the
+   three files in the repository is a symlink.
 6. Starts the watchdog and waits for its first log line.
-7. Runs the health check (see below) and shows the result.
+7. Removes an old copy that an earlier version installed, if there is
+   one and that is safe (see below).
+8. Runs the health check (see below) and shows the result.
 
 If a step fails after the old watchdog was stopped, the installer says
 plainly that the watchdog is not running. If the health check fails, the
@@ -88,15 +92,22 @@ version.
 
 | File | What it is |
 |---|---|
-| `/usr/local/libexec/fseventsd-watchdog` | The program. |
+| `/Library/PrivilegedHelperTools/fseventsd-watchdog` | The program. |
+| `/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall` | The uninstaller (see [Uninstall](#uninstall)). |
 | `/Library/LaunchDaemons/local.fseventsd-watchdog.plist` | The launchd job. launchd is the part of macOS that starts background programs; this file tells it to start the watchdog at boot and to restart it if it stops. |
 | `/var/log/fseventsd-watchdog.log` | The log file. It is created when the watchdog first runs. |
 | `/var/run/fseventsd-watchdog/` | A small folder that only root can open. It holds one empty file, `lock`, that makes sure only one copy of the watchdog runs. The installer does not create it: the watchdog creates it each time it starts. macOS empties `/var/run` whenever the Mac starts up, so the watchdog recreates it at every boot. |
 
-If `/usr/local` or `/usr/local/libexec` does not exist yet, the
-installer creates it, owned by root. The installer refuses to install if
+If `/Library/PrivilegedHelperTools` does not exist yet, the installer
+creates it (root:wheel, mode 1755). The installer refuses to install if
 anyone but root can change one of the folders above (or a folder above
 them).
+
+On upgrade, the installer removes an old copy in `/usr/local/libexec`,
+where earlier versions installed the program, if that is safe: it must
+be an ordinary file, and only root may be able to change the folders
+above it; otherwise it leaves it there, with a message. The old copy is
+not running either way.
 
 ### The "Background Items Added" notice
 
@@ -121,7 +132,7 @@ as root.
 ## Check that it is working
 
 ```sh
-sudo /usr/local/libexec/fseventsd-watchdog --check
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check
 ```
 
 This only reads; it never restarts anything. It prints one line per
@@ -153,7 +164,7 @@ It needs `sudo`: without it, the footprint check fails with the hint
 `run with sudo`. For more detail under each check, add `--verbose`:
 
 ```sh
-sudo /usr/local/libexec/fseventsd-watchdog --check --verbose
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check --verbose
 ```
 
 ## Reading the log
@@ -212,7 +223,7 @@ watchdog waits at least 15 minutes between restarts.
 
 You do not need to. The installed copy runs all the time.
 
-If you run `sudo /usr/local/libexec/fseventsd-watchdog` with no
+If you run `sudo /Library/PrivilegedHelperTools/fseventsd-watchdog` with no
 arguments while the installed watchdog is running, it logs an error with
 the hint "the installed watchdog is already running; use --check to
 inspect it" and exits. Only one copy may run, so that two copies cannot
@@ -226,13 +237,26 @@ launchd.
 
 ## Uninstall
 
+In Terminal, run the uninstaller that the installer put in place:
+
+```sh
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall
+```
+
+Source installs made before the uninstaller existed do not have that
+file. For those, run the script from your checkout instead (it works
+for any install, and asks for your password itself):
+
 ```sh
 cd ~/Developer/fseventsd-watchdog
 ./scripts/uninstall.sh
 ```
 
-Run this in Terminal too. It stops the watchdog and removes the program
-and the launchd job file. It is safe to run more than once.
+Either way, it stops the watchdog and removes the program, the
+uninstaller and the launchd job file, and makes macOS forget the
+installer package's receipt if there is one. If an earlier version
+left a copy in `/usr/local/libexec`, it also removes that copy if that
+is safe, as the installer does. It is safe to run more than once.
 
 It keeps two things:
 

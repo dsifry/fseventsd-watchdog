@@ -27,7 +27,7 @@ const SMALL: u64 = 100 << 20;
 /// A bloated footprint: 2 GiB.
 const BIG: u64 = 2 << 30;
 
-const ROOT_HINT: &str = "the watchdog must run as root; reinstall with scripts/install.sh";
+const ROOT_HINT: &str = "the watchdog must run as root: run it with sudo, or reinstall it from https://dsifry.github.io/fseventsd-watchdog/";
 const TIMEOUT_HINT: &str = "the system may be overloaded; it will retry";
 const RELAUNCH_HINT: &str =
     "launchd normally relaunches it within seconds; if this persists, reboot";

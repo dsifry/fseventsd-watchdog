@@ -22,7 +22,7 @@ const NEW: i64 = 5678;
 /// 2 GiB, logged as `footprint_mib=2048`.
 const TWO_GIB: u64 = 2 << 30;
 
-const ROOT_HINT: &str = "the watchdog must run as root; reinstall with scripts/install.sh";
+const ROOT_HINT: &str = "the watchdog must run as root: run it with sudo, or reinstall it from https://dsifry.github.io/fseventsd-watchdog/";
 const RELAUNCH_HINT_TEXT: &str =
     "launchd normally relaunches it within seconds; if this persists, reboot";
 

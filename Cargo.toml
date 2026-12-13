@@ -2,6 +2,8 @@
 name = "fseventsd-watchdog"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/dsifry/fseventsd-watchdog"
 description = "Restarts macOS fseventsd when its event table overflows or its memory footprint stays too large"
 
 [lib]

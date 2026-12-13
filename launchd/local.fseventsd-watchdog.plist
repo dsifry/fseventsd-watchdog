@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchDaemon for fseventsd-watchdog. scripts/install.sh copies this file
-  to /Library/LaunchDaemons/local.fseventsd-watchdog.plist (root:wheel 0644).
+  LaunchDaemon for fseventsd-watchdog. scripts/install.sh or the installer
+  package copies this file to
+  /Library/LaunchDaemons/local.fseventsd-watchdog.plist (root:wheel 0644).
 
   The paths and the label here must match src/config.rs; tests/scripts.rs
   checks that they do.
@@ -16,7 +17,7 @@
 	<!-- The program, by absolute path, with no arguments. -->
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/libexec/fseventsd-watchdog</string>
+		<string>/Library/PrivilegedHelperTools/fseventsd-watchdog</string>
 	</array>
 
 	<!-- Start at boot and when the job is loaded; restart it if it exits. -->
