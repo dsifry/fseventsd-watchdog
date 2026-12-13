@@ -287,11 +287,16 @@ start_job_and_wait_for_start_line() {
   # shellcheck disable=SC2034
   saw_start=0
   tries="${START_WAIT_SECONDS}"
-  while [ "${tries}" -gt 0 ]; do
+  # Probe, then sleep, START_WAIT_SECONDS times, then probe once more, so
+  # a line written during the last sleep still counts.
+  while true; do
     # shellcheck disable=SC2016  # $0 is awk's, not the shell's
     if ${AS_ROOT:+"$AS_ROOT"} /usr/bin/awk -v "skip=${log_lines_before}" 'NR > skip && index($0, " start ") { found = 1 } END { exit !found }' "${LOG_FILE}" 2>/dev/null; then
       # shellcheck disable=SC2034
       saw_start=1
+      break
+    fi
+    if [ "${tries}" -le 0 ]; then
       break
     fi
     tries="$((tries - 1))"

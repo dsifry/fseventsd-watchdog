@@ -441,7 +441,13 @@ fake_install() {
 fake_awk() {
   case "${1:-}" in
     'END { print NR }') printf '%s\n' "${LOG_LINES}" ;;
-    -v) return "${START_STATUS}" ;;
+    -v)
+      awk_probes=$((awk_probes + 1))
+      if [ "${START_FOUND_AT}" -gt 0 ] && [ "${awk_probes}" -ge "${START_FOUND_AT}" ]; then
+        return 0
+      fi
+      return "${START_STATUS}"
+      ;;
     *) exit 97 ;;
   esac
 }
@@ -483,7 +489,8 @@ fake_env() {
 /// paths under `FSW_SCRATCH` (and not `RM_LEAVE`); any other path exits
 /// 97. `fake_sudo` records and runs its arguments (`AS_ROOT=fake_sudo`
 /// for the source-script form). `fake_awk` prints `LOG_LINES` for the
-/// line count and returns `START_STATUS` for the start-line search.
+/// line count and returns `START_STATUS` for the start-line search, except that from
+/// probe number `START_FOUND_AT` (when above 0) on it returns 0.
 /// `fake_pkgutil` accepts only `--pkg-info`/`--forget` of `PKG_ID`: it
 /// returns `PKGINFO_STATUS` (default 1: no receipt) for `--pkg-info`,
 /// and prints `FORGET_OUTPUT` (if set) and returns `FORGET_STATUS` for
@@ -495,6 +502,14 @@ fake_env() {
 /// Panics instead of running if a copied line would run anything but
 /// shell builtins, the fakes and the copied functions.
 pub fn run_functions(spec: &Harness<'_>, tail: &str) -> ShellRun {
+    run_functions_env(spec, tail, &[])
+}
+
+/// `run_functions` with `env` set in bash's (otherwise empty)
+/// environment. Pass paths and other data this way, and have the
+/// prelude or tail read them as `"${NAME}"`: the value is then never
+/// part of the script text, so a `$` or a quote in it is not expanded.
+pub fn run_functions_env(spec: &Harness<'_>, tail: &str, env: &[(&str, &str)]) -> ShellRun {
     assert_not_root();
     let defs = read(spec.defs_from);
     let from = read(spec.from);
@@ -552,6 +567,8 @@ FSW_SCRATCH=""
 RM_LEAVE=""
 LOG_LINES=0
 START_STATUS=0
+START_FOUND_AT=0
+awk_probes=0
 PKG_ID="test.pkg.id"
 PKGINFO_STATUS=1
 FORGET_STATUS=0
@@ -568,6 +585,7 @@ CHECK_STATUS=0
         .arg("-c")
         .arg(&program)
         .env_clear()
+        .envs(env.iter().copied())
         .output()
         .expect("run bash");
     ShellRun {

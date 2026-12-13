@@ -90,6 +90,14 @@ fn mode_of(path: &str) -> u32 {
         & 0o7777
 }
 
+/// A checkout's file is runnable by its owner and not writable by group
+/// or other. (Not an exact 0755: a checkout made under umask 077 is 0700.)
+fn assert_runnable_by_owner(path: &str) {
+    let mode = mode_of(path);
+    assert!(mode & 0o100 != 0, "{path} is executable by its owner");
+    assert_eq!(mode & 0o022, 0, "{path} is writable by group/other");
+}
+
 /// Runs `assemble.sh TEMPLATE OUTPUT LAST`, as the user, with an empty
 /// environment.
 fn run_assemble(template: &str, output: &str, last: &str) -> Output {
@@ -375,7 +383,7 @@ fn assert_absolute_tools(name: &str, text: &str, allow_dollar: &[&str]) {
 fn assemble_is_strict_and_uses_absolute_tools() {
     let text = read(ASSEMBLE);
     assert!(text.starts_with("#!/bin/bash\n"));
-    assert_eq!(mode_of(repo_path(ASSEMBLE).to_str().unwrap()), 0o755);
+    assert_runnable_by_owner(repo_path(ASSEMBLE).to_str().unwrap());
     let first_code = text
         .lines()
         .position(|line| !code_of(line).trim().is_empty())
@@ -437,7 +445,7 @@ fn root_run_files_start_with_the_prologue() {
         &terminal_path,
         &package_path,
     ] {
-        assert_eq!(mode_of(path), 0o755, "{path}");
+        assert_runnable_by_owner(path);
     }
 }
 

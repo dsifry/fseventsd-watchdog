@@ -20,7 +20,7 @@ use std::process::Command;
 use support::{
     Harness, OddDir, SYSTEM_TOOLS, ShellRun, calls, code_lines_with, code_of, constant,
     defined_functions, function_body, function_text, guard_refuses, harness_code, lines_with,
-    odd_dir_prelude, only_line, read, repo_path, run_functions,
+    odd_dir_prelude, only_line, read, repo_path, run_functions, run_functions_env,
 };
 
 /// Where the installed binary lives (plan, Global Constraints). It is
@@ -244,7 +244,9 @@ fn scripts_are_executable_bash() {
         .unwrap_or_else(|e| panic!("stat {COMMON}: {e}"))
         .permissions()
         .mode();
-    assert_eq!(mode & 0o777, 0o644, "{COMMON} is mode 0644");
+    assert!(mode & 0o400 != 0, "{COMMON} is readable by its owner");
+    assert_eq!(mode & 0o111, 0, "{COMMON} is executable by no one");
+    assert_eq!(mode & 0o022, 0, "{COMMON} is writable by group/other");
     assert_eq!(
         read(COMMON).lines().next(),
         Some("# shellcheck shell=bash"),
@@ -779,9 +781,9 @@ fn common_root_commands_use_as_root() {
 
 /// The prelude for runs of `stop_job`: the plist path, a short wait and
 /// the `print` statuses.
-fn stop_prelude(plist: &str, statuses: &str, as_root: &str) -> String {
+fn stop_prelude(statuses: &str, as_root: &str) -> String {
     format!(
-        "readonly UNLOAD_WAIT_SECONDS=3\nreadonly PLIST_DST='{plist}'\nstatuses=({statuses})\nAS_ROOT=\"{as_root}\"\n"
+        "readonly UNLOAD_WAIT_SECONDS=3\nreadonly PLIST_DST=\"${{FSW_PLIST}}\"\nstatuses=({statuses})\nAS_ROOT=\"{as_root}\"\n"
     )
 }
 
@@ -812,7 +814,7 @@ fn stop_job_boots_out_by_path_only_when_plist_planned() {
     for as_root in ["", "fake_sudo"] {
         for defs in [INSTALL, UNINSTALL] {
             let run_with = |plist: &str, planned: &str, statuses: &str| {
-                let prelude = stop_prelude(plist, statuses, as_root);
+                let prelude = stop_prelude(statuses, as_root);
                 let spec = Harness {
                     defs_from: defs,
                     functions,
@@ -820,11 +822,15 @@ fn stop_job_boots_out_by_path_only_when_plist_planned() {
                     extra: &[],
                     prelude: &prelude,
                 };
-                let tail = format!(
-                    "planned_files=\"{planned}\"\nstop_job \"a\" \"b\" \"c\"\n\
-                     printf '%s' \"${{launchctl_log}}\"\necho \"stopped=${{stopped}}\""
-                );
-                run_functions(&spec, &tail)
+                // The paths go in the environment, so a `$` in a scratch
+                // path is data, not something bash expands.
+                let tail = "planned_files=\"${FSW_PLANNED}\"\nstop_job \"a\" \"b\" \"c\"\n\
+                     printf '%s' \"${launchctl_log}\"\necho \"stopped=${stopped}\"";
+                run_functions_env(
+                    &spec,
+                    tail,
+                    &[("FSW_PLIST", plist), ("FSW_PLANNED", planned)],
+                )
             };
             let run = |planned: &str, statuses: &str| {
                 run_with("/nonexistent/test.plist", planned, statuses)
@@ -2578,7 +2584,7 @@ fn scripts_mention_no_old_install_path() {
 
 #[test]
 fn start_job_starts_and_waits_for_the_start_line() {
-    let run = |defs: &str, as_root: &str, bootstrap: u8, start: u8| {
+    let run = |defs: &str, as_root: &str, bootstrap: u8, start: u8, found_at: u8| {
         let prelude = format!(
             "readonly PLIST_DST=\"/nonexistent/test.plist\"\n\
              readonly LOG_FILE=\"/nonexistent/test.log\"\n\
@@ -2586,6 +2592,7 @@ fn start_job_starts_and_waits_for_the_start_line() {
              AS_ROOT=\"{as_root}\"\n\
              BOOTSTRAP_STATUS={bootstrap}\n\
              START_STATUS={start}\n\
+             START_FOUND_AT={found_at}\n\
              LOG_LINES=7\n"
         );
         let spec = Harness {
@@ -2607,7 +2614,7 @@ fn start_job_starts_and_waits_for_the_start_line() {
     for defs in [INSTALL, UNINSTALL] {
         for as_root in ["", "fake_sudo"] {
             // bootstrap fails: returns 1, before any waiting.
-            let r = run(defs, as_root, 5, 0);
+            let r = run(defs, as_root, 5, 0, 0);
             assert_eq!(r.code, Some(0), "{r:?}");
             assert_eq!(
                 r.out,
@@ -2615,17 +2622,32 @@ fn start_job_starts_and_waits_for_the_start_line() {
                 "{r:?}"
             );
             // The start line is there: found at once.
-            let r = run(defs, as_root, 0, 0);
+            let r = run(defs, as_root, 0, 0, 0);
             assert_eq!(
                 r.out,
                 format!("{bootstrap}returned 0 saw_start=1 sleeps=0\n"),
                 "{r:?}"
             );
             // It never appears: 0 after START_WAIT_SECONDS one-second tries.
-            let r = run(defs, as_root, 0, 1);
+            let r = run(defs, as_root, 0, 1, 0);
             assert_eq!(
                 r.out,
                 format!("{bootstrap}returned 0 saw_start=0 sleeps=3\n"),
+                "{r:?}"
+            );
+            // It appears only during the last sleep: the probe after
+            // that sleep finds it (the 4th probe, after 3 sleeps).
+            let r = run(defs, as_root, 0, 1, 4);
+            assert_eq!(
+                r.out,
+                format!("{bootstrap}returned 0 saw_start=1 sleeps=3\n"),
+                "{r:?}"
+            );
+            // Found on the 2nd probe: stops after 1 sleep.
+            let r = run(defs, as_root, 0, 1, 2);
+            assert_eq!(
+                r.out,
+                format!("{bootstrap}returned 0 saw_start=1 sleeps=1\n"),
                 "{r:?}"
             );
             if as_root == "fake_sudo" {
@@ -2760,12 +2782,11 @@ fn run_job_functions_with_bin(
     bin: &str,
     tail: &str,
 ) -> ShellRun {
-    assert!(!bin.contains('"'));
     let statuses: Vec<String> = statuses.iter().map(u8::to_string).collect();
     let prelude = format!(
         "readonly LABEL=\"test.label\"\n\
          readonly UNLOAD_WAIT_SECONDS=3\n\
-         readonly BIN_DST=\"{bin}\"\n\
+         readonly BIN_DST=\"${{FSW_BIN}}\"\n\
          statuses=({})\n",
         statuses.join(" ")
     );
@@ -2778,7 +2799,7 @@ fn run_job_functions_with_bin(
         extra,
         prelude: &prelude,
     };
-    run_functions(&spec, tail)
+    run_functions_env(&spec, tail, &[("FSW_BIN", bin)])
 }
 
 #[test]
