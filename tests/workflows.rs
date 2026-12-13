@@ -1121,6 +1121,12 @@ fn releasing_doc_covers_required_items() {
             "DEVELOPER_TEAM_ID",
         ],
     );
+    // The installer panes link to the project page, so it must be live first.
+    assert_has(
+        "RELEASING.md (page first)",
+        &doc,
+        &["the project page is live"],
+    );
     // The environment and repository settings.
     assert_has(
         "RELEASING.md (settings)",

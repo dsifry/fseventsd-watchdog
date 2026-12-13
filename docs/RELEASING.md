@@ -530,7 +530,11 @@ If any step fails, do not publish; see part 8.1.
 
 ## 7. Publishing
 
-When every step in part 6 passed:
+Publish only when every step in part 6 passed **and**
+the project page is live at <https://dsifry.github.io/fseventsd-watchdog/>.
+The installer's help links (`#check`, `#install-failed`, `#uninstall`)
+point there, so a release published earlier sends people who hit a
+problem to a missing page. Until then, leave the release as a draft. Then:
 
 ```sh
 gh release edit v0.2.0 --draft=false
