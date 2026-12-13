@@ -307,7 +307,7 @@ is the upgrade test of the draft release (part 6).
 2. Create and push the annotated trial tag:
 
    ```sh
-   git tag -a v0.2.0-dryrun.1 -m "Trial run for 0.2.0"
+   git tag -a --cleanup=whitespace v0.2.0-dryrun.1 -m "Trial run for 0.2.0"
    git push origin v0.2.0-dryrun.1
    git rev-parse 'v0.2.0-dryrun.1^{commit}'     # note this commit SHA
    ```
@@ -389,11 +389,11 @@ come from the workflow:
 | `tag … is version …, but Cargo.toml says …` | Delete the tag; tag the version in `Cargo.toml` on `main`. |
 | `… is not on main; tag only commits on main` | Delete the tag; tag a commit on `main`. |
 | `CI on main has not passed for …` | Wait until CI on `main` is green for that commit, then **Re-run all jobs** on the Release run (`gh run rerun <run ID>`). |
-| `tag … is not annotated` | Delete the tag; create it with `git tag -a`. |
+| `tag … is not annotated` | Delete the tag; create it with `git tag -a --cleanup=whitespace`. |
 | `notarization of … ended with status …` | The step printed Apple's notarization log (`notarytool log`) right above this line. Fix what it names. "Team is not yet configured for notarization" means the team is not yet set up for notarization; waiting alone often does not fix it. Contact Apple Developer Programs Support (Development and Technical), then try again after they confirm. |
 | `the universal binary has architectures: …` | The build did not produce both `arm64` and `x86_64`; check `rust-toolchain.toml` lists both targets. |
 | `tag … no longer points at …` | The tag was moved after the push. Delete it and tag the intended commit again. |
-| `tag … has an empty message; it is the release notes` | The message is empty or blank. Delete the draft if one exists and the tag; create the tag again with `git tag -a` and a message. |
+| `tag … has an empty message; it is the release notes` | The message is empty or blank. Delete the draft if one exists and the tag; create the tag again with `git tag -a --cleanup=whitespace` and a message. |
 | `the package contains AppleDouble ._ entries` | The package build picked up `._` files; fix `scripts/build-pkg.sh` or its inputs by pull request. |
 | `the signed binary lacks the hardened runtime flag` | The App identity or `codesign` step is wrong; check `DEVELOPER_ID_APP_NAME`. |
 | `… is not signed by team …` | `DEVELOPER_TEAM_ID` or `DEVELOPER_ID_INSTALLER_NAME` is wrong. |
@@ -425,12 +425,14 @@ by pull request and wait for CI on `main` first.
 
 4. **Write the release notes and create the annotated tag.** The tag's
    message becomes the release notes; an empty or blank message (only
-   spaces or newlines) fails the `publish` job.
+   spaces or newlines) fails the `publish` job. `--cleanup=whitespace`
+   keeps Markdown headings: without it, `git tag` drops every line that
+   starts with `#`.
 
    ```sh
    git switch main
    git pull --ff-only
-   git tag -a v0.2.0 -F ~/release-notes-0.2.0.md
+   git tag -a --cleanup=whitespace v0.2.0 -F ~/release-notes-0.2.0.md
    git push origin v0.2.0
    git rev-parse 'v0.2.0^{commit}'     # note this commit SHA
    ```

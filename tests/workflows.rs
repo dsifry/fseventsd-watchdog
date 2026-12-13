@@ -1094,7 +1094,8 @@ fn publish_makes_a_draft_from_the_annotated_tag() {
         &run,
         &[
             REFETCH,
-            "git tag -l --format='%(contents)' \"$TAG\" > \"$RUNNER_TEMP/notes.md\"",
+            "git tag -l --format='%(contents)' \"$TAG\"",
+            "git tag -l --format='%(contents:signature)' \"$TAG\"",
             "gh release create \"$TAG\" --draft --verify-tag --notes-file \"$RUNNER_TEMP/notes.md\" --title \"fseventsd-watchdog $VERSION\" fseventsd-watchdog.pkg Uninstall-fseventsd-watchdog.pkg SHA256SUMS",
         ],
     );
@@ -1126,8 +1127,125 @@ fn publish_makes_a_draft_from_the_annotated_tag() {
     assert!(run_index(publish, "git tag -l") < run_index(publish, "gh release create"));
 }
 
-/// Runs the notes step's check (every line after the `git tag` line that
-/// writes the file) on a notes file holding `notes`, as the user, with
+/// The notes are the tag message, verbatim, without a signed tag's
+/// PGP/SSH signature: `%(contents)` is the message followed by the
+/// signature, and `%(contents:signature)` is that signature, so the step
+/// cuts the one off the end of the other (CodeRabbit PR #5). Field names
+/// per https://git-scm.com/docs/git-for-each-ref. Not
+/// `%(contents:subject)`: it joins the lines of the first paragraph, so
+/// `# 0.2.0` followed by a list would become one line.
+const NOTES_LINES: &str = "notes=$(git tag -l --format='%(contents)' \"$TAG\")\n\
+signature=$(git tag -l --format='%(contents:signature)' \"$TAG\")\n\
+printf '%s\\n' \"${notes%\"$signature\"}\" > \"$RUNNER_TEMP/notes.md\"\n";
+
+fn notes_run() -> String {
+    step_running(&release()["jobs"]["publish"], "git tag -l")["run"]
+        .as_str()
+        .expect("notes step run")
+        .to_string()
+}
+
+/// Runs the whole notes step with the real `git` in a scratch repository
+/// whose tag `v0.2.0` has the raw message `message` (signature included,
+/// made with `git mktag`, which does not verify signatures). Returns the
+/// exit code, stderr and the notes file.
+fn notes_for_tag(message: &str, case: usize) -> (Option<i32>, String, String) {
+    support::assert_not_root();
+    let dir = std::env::temp_dir().join(format!("fsw-tag-notes-{}-{case}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let git = |args: &[&str], input: Option<&str>| -> String {
+        let mut cmd = Command::new("/usr/bin/git");
+        cmd.args(args)
+            .current_dir(&dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("git");
+        let mut stdin = child.stdin.take().expect("stdin");
+        if let Some(text) = input {
+            std::io::Write::write_all(&mut stdin, text.as_bytes()).expect("git stdin");
+        }
+        drop(stdin);
+        let out = child.wait_with_output().expect("git");
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    };
+    git(&["init", "-q"], None);
+    git(&["commit", "-q", "--allow-empty", "-m", "c"], None);
+    let commit = git(&["rev-parse", "HEAD"], None);
+    let object = format!(
+        "object {commit}\ntype commit\ntag v0.2.0\ntagger t <t@example.com> 0 +0000\n\n{message}"
+    );
+    let tag = git(&["mktag"], Some(&object));
+    git(&["update-ref", "refs/tags/v0.2.0", &tag], None);
+    let result = Command::new("/bin/bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-eo",
+            "pipefail",
+            "-c",
+            &notes_run(),
+        ])
+        .current_dir(&dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("TAG", "v0.2.0")
+        .env("RUNNER_TEMP", &dir)
+        .output()
+        .expect("run bash");
+    let notes = std::fs::read_to_string(dir.join("notes.md")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    (
+        result.status.code(),
+        String::from_utf8_lossy(&result.stderr).into_owned(),
+        notes,
+    )
+}
+
+const PGP: &str = "-----BEGIN PGP SIGNATURE-----\n\niQEz\n-----END PGP SIGNATURE-----\n";
+const SSH: &str = "-----BEGIN SSH SIGNATURE-----\nU1NI\n-----END SSH SIGNATURE-----\n";
+
+#[test]
+fn notes_exclude_the_tag_signature() {
+    let run = notes_run();
+    assert!(run.starts_with(NOTES_LINES), "{run}");
+    assert!(!run.contains("contents:subject"), "{run}");
+    assert!(!run.contains("contents:body"), "{run}");
+    let notes = "# fseventsd-watchdog 0.2.0\n- one\n- two\n\n## Fixes\n\n- three\n";
+    for (case, signature) in ["", PGP, SSH].iter().enumerate() {
+        // A signed tag's notes may end in one extra newline; Markdown
+        // ignores trailing blank lines.
+        let (code, stderr, got) = notes_for_tag(&format!("{notes}{signature}"), case);
+        assert_eq!((code, stderr), (Some(0), String::new()), "{signature:?}");
+        assert_eq!(got.trim_end(), notes.trim_end(), "{signature:?}");
+    }
+    let empty = "fseventsd-watchdog: tag v0.2.0 has an empty message; it is the release notes\n";
+    for (case, signature) in [PGP, SSH].iter().enumerate() {
+        let (code, stderr, _) = notes_for_tag(signature, 10 + case);
+        assert_eq!(
+            (code, stderr),
+            (Some(1), empty.to_string()),
+            "{signature:?}"
+        );
+    }
+}
+
+/// Runs the notes step's check (every line after the lines that write
+/// the file) on a notes file holding `notes`, as the user, with
 /// an empty environment and a PATH holding only `grep`.
 fn check_notes(notes: &str, case: usize) -> (Option<i32>, String) {
     support::assert_not_root();
@@ -1135,8 +1253,9 @@ fn check_notes(notes: &str, case: usize) -> (Option<i32>, String) {
         .as_str()
         .expect("notes step run")
         .to_string();
-    let (first, check) = run.split_once('\n').expect("notes step has a check");
-    assert!(first.starts_with("git tag -l "), "{first}");
+    let at = run.find("\nif ").expect("notes step has a check") + 1;
+    let (first, check) = run.split_at(at);
+    assert_eq!(first, NOTES_LINES);
     let dir = std::env::temp_dir().join(format!("fsw-release-notes-{}-{case}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let path = dir.join("path");
@@ -1337,6 +1456,21 @@ fn releasing_doc_covers_required_items() {
             "identity example without placeholders: {line}"
         );
     }
+}
+
+/// `git tag -a` strips `#` lines from the message by default
+/// (`--cleanup=strip`), which would drop the Markdown headings of the
+/// release notes; `--cleanup=whitespace` keeps them (CodeRabbit PR #5).
+#[test]
+fn releasing_tags_keep_markdown_headings() {
+    let doc = releasing_text();
+    let uses = doc.matches("git tag -a").count();
+    assert!(uses >= 2, "RELEASING.md shows git tag -a {uses} times");
+    assert_eq!(
+        doc.matches("git tag -a --cleanup=whitespace").count(),
+        uses,
+        "every git tag -a in RELEASING.md needs --cleanup=whitespace"
+    );
 }
 
 #[test]
