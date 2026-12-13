@@ -130,8 +130,17 @@ uninstall_everything() {
       step "removed ${path}"
     fi
   done
+  # Nothing stopped or removed: say what was done, if anything, and
+  # claim "not installed" only if no old copy was left in place
+  # (remove_old_location has said why it left one).
   if [ "${stopped}" -eq 0 ] && [ "${removed_any}" -eq 0 ] && [ "${old_removed}" -eq 0 ]; then
-    step "nothing to remove: fseventsd-watchdog is not installed"
+    if [ "${receipt_forgotten}" -eq 1 ]; then
+      step "forgot the installer receipt"
+    elif path_exists "${OLD_BIN_DST}" || path_exists "${OLD_BIN_TMP}"; then
+      step "nothing removed"
+    else
+      step "nothing to remove: fseventsd-watchdog is not installed"
+    fi
   fi
   if path_exists "${LOG_FILE}"; then
     step "kept the log ${LOG_FILE}: delete it yourself if you no longer want it"

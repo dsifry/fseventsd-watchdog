@@ -66,17 +66,25 @@ changing=0
 # Runs when the script ends, also after Control-C. If it stopped
 # part-way through the change, it asks launchd and says plainly whether
 # a watchdog is running, or that it could not find out. It only prints:
-# it never stops the script a second time. (shellcheck cannot see that
-# the trap below calls it.)
+# it never stops the script a second time. The command it suggests for
+# finding out is the program's health check if the program is there,
+# and otherwise launchd's own answer (which needs no sudo). (shellcheck
+# cannot see that the trap below calls it.)
 # shellcheck disable=SC2329
 on_exit() {
   local code="$?"
+  local look
   if [ "${code}" -ne 0 ] && [ "${changing}" -eq 1 ]; then
+    if path_exists "${BIN_DST}"; then
+      look="sudo ${BIN_DST} --check"
+    else
+      look="/bin/launchctl print system/${LABEL}"
+    fi
     query_job
     case "${job_state}" in
       loaded)
         printf '\nThe install did not finish. launchd still has a watchdog job loaded.\n' >&2
-        printf 'If it was being stopped, it can be gone within a minute, so check: sudo %s --check\n' "${BIN_DST}" >&2
+        printf 'If it was being stopped, it can be gone within a minute, so check: %s\n' "${look}" >&2
         printf 'To finish the install, run ./scripts/install.sh again.\n' >&2
         ;;
       absent)
@@ -85,7 +93,7 @@ on_exit() {
       *)
         printf '\nThe install did not finish, and it could not tell whether a watchdog is running\n' >&2
         printf '(/bin/launchctl print system/%s failed with status %s).\n' "${LABEL}" "${launchctl_status}" >&2
-        printf 'To find out, run: sudo %s --check\n' "${BIN_DST}" >&2
+        printf 'To find out, run: %s\n' "${look}" >&2
         printf 'To finish the install, run ./scripts/install.sh again.\n' >&2
         ;;
     esac
@@ -112,8 +120,9 @@ cd -P "${script_dir}/.."
 readonly REPO_DIR="${PWD}"
 readonly BUILT="${REPO_DIR}/target/release/fseventsd-watchdog"
 readonly PLIST_SRC="${REPO_DIR}/launchd/local.fseventsd-watchdog.plist"
-# The uninstall helper, assembled from pkg/uninstall-helper.sh and
-# pkg/lib/common.sh into one file that loads nothing at run time.
+# The uninstall helper, assembled from pkg/uninstall-helper.sh by
+# scripts/assemble.sh, which inlines common.sh, so it sources no other
+# file.
 readonly HELPER_BUILT="${REPO_DIR}/target/pkg/fseventsd-watchdog-uninstall"
 
 [ -f "${REPO_DIR}/Cargo.toml" ] || die "${REPO_DIR} does not look like the fseventsd-watchdog repository"

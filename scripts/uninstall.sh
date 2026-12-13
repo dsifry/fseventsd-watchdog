@@ -128,32 +128,43 @@ if [ "${old_removed}" -eq 1 ]; then removed=1; fi
 # With no receipt this does nothing and asks for no password.
 forget_receipt
 
-step "Summary"
-if [ "${removed}" -eq 1 ]; then
-  printf 'fseventsd-watchdog is uninstalled.\n'
-else
-  printf 'Nothing to remove: fseventsd-watchdog is not installed.\n'
-fi
-if path_exists "${LOG_FILE}"; then
-  printf 'Kept the log: %s\n' "${LOG_FILE}"
-  printf 'Delete it yourself if you no longer want it.\n'
-else
-  printf 'There is no log file at %s.\n' "${LOG_FILE}"
-fi
-# The lock folder (and the empty lock file in it) is left where it is,
-# on purpose. A watchdog that you started by hand is not a launchd job,
-# so the steps above do not stop it, and it keeps the lock file open.
-# If the file were deleted, the next install would make a new one, both
-# copies would hold "the" lock, and two watchdogs would run. Left in
-# place, the lock keeps working. It costs nothing: macOS empties
-# /var/run every time the Mac starts, and an empty lock file does not
-# stop a new install from taking the lock. (An older version kept its
-# lock file directly in /var/run; that one is left alone for the same
-# reasons, and because other system users can change /var/run, so root
-# must not delete by path in it.)
-if path_exists "${LOCK_DIR}"; then
-  printf 'Kept the lock folder: %s\n' "${LOCK_DIR}"
-  printf 'It holds one empty file. macOS clears it the next time the Mac starts,\n'
-  printf 'and it does not get in the way of installing again.\n'
-fi
+# Says what was done and what was kept. Nothing removed is "not
+# installed" only if no old copy was left in place and no receipt was
+# forgotten.
+print_summary() {
+  step "Summary"
+  if [ "${removed}" -eq 1 ]; then
+    printf 'fseventsd-watchdog is uninstalled.\n'
+  elif [ "${receipt_forgotten}" -eq 1 ]; then
+    printf 'Forgot the installer receipt.\n'
+  elif path_exists "${OLD_BIN_DST}" || path_exists "${OLD_BIN_TMP}"; then
+    # remove_old_location has said why it left the old copy.
+    printf 'Nothing removed.\n'
+  else
+    printf 'Nothing to remove: fseventsd-watchdog is not installed.\n'
+  fi
+  if path_exists "${LOG_FILE}"; then
+    printf 'Kept the log: %s\n' "${LOG_FILE}"
+    printf 'Delete it yourself if you no longer want it.\n'
+  else
+    printf 'There is no log file at %s.\n' "${LOG_FILE}"
+  fi
+  # The lock folder (and the empty lock file in it) is left where it is,
+  # on purpose. A watchdog that you started by hand is not a launchd job,
+  # so the steps above do not stop it, and it keeps the lock file open.
+  # If the file were deleted, the next install would make a new one, both
+  # copies would hold "the" lock, and two watchdogs would run. Left in
+  # place, the lock keeps working. It costs nothing: macOS empties
+  # /var/run every time the Mac starts, and an empty lock file does not
+  # stop a new install from taking the lock. (An older version kept its
+  # lock file directly in /var/run; that one is left alone for the same
+  # reasons, and because other system users can change /var/run, so root
+  # must not delete by path in it.)
+  if path_exists "${LOCK_DIR}"; then
+    printf 'Kept the lock folder: %s\n' "${LOCK_DIR}"
+    printf 'It holds one empty file. macOS clears it the next time the Mac starts,\n'
+    printf 'and it does not get in the way of installing again.\n'
+  fi
+}
+print_summary
 exit 0

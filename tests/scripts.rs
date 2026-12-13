@@ -1136,7 +1136,14 @@ fn install_marks_the_change_before_stopping_the_old_job() {
         loaded.contains("still has a watchdog job loaded"),
         "{loaded}"
     );
-    assert!(loaded.contains("--check"), "{loaded}");
+    // It suggests a way to check: the health check if the program is
+    // there, otherwise launchd (see
+    // `install_exit_handler_suggests_a_check_that_is_there`).
+    assert!(loaded.contains("\"${look}\""), "{loaded}");
+    assert!(
+        body[..asked].contains("      look=\"sudo ${BIN_DST} --check\"\n"),
+        "{body}"
+    );
     assert!(!loaded.contains("NOT running"), "{loaded}");
     assert!(
         unloaded.contains("The watchdog is NOT running."),
@@ -1692,8 +1699,8 @@ fn uninstall_never_touches_the_lock() {
     assert_eq!(
         lock_lines(&uninstall),
         [
-            "if path_exists \"${LOCK_DIR}\"; then",
-            "  printf 'Kept the lock folder: %s\\n' \"${LOCK_DIR}\"",
+            "  if path_exists \"${LOCK_DIR}\"; then",
+            "    printf 'Kept the lock folder: %s\\n' \"${LOCK_DIR}\"",
         ]
     );
     // Nothing under /var/run is ever handed to a command: the only
@@ -2371,10 +2378,9 @@ fn install_removes_old_location_after_start() {
 
 #[test]
 fn uninstall_never_plans_the_old_location() {
+    // (That the source uninstaller's plan and loop name exactly the six
+    // new-location files is `uninstall_plans_only_new_location_files`.)
     for file in [UNINSTALL, "pkg/uninstall-helper.sh"] {
-        if file != UNINSTALL && !repo_path(file).exists() {
-            continue; // the helper comes with Task A4
-        }
         let text = read(file);
         for line in text.lines() {
             if line.contains("plan_removal") || line.contains("for path in") {
@@ -2384,11 +2390,6 @@ fn uninstall_never_plans_the_old_location() {
             }
         }
     }
-    // The six new-location files, and only those.
-    let uninstall = read(UNINSTALL);
-    only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
-    only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
-    assert!(!uninstall.contains("OLD_BIN"));
 }
 
 #[test]
@@ -2469,6 +2470,85 @@ fn uninstall_sh_calls_remove_old_location_after_stop_job() {
     );
     // Before the summary that reads removed.
     assert!(call < only_line(&uninstall, "if [ \"${removed}\" -eq 1 ]; then"));
+}
+
+/// Runs the source uninstaller's `print_summary` with `removed` and
+/// `receipt_forgotten` set, against scratch stand-ins for the log, the
+/// lock folder and the old location.
+fn run_uninstall_summary(dir: &str, removed: u8, forgotten: u8) -> ShellRun {
+    let prelude = format!(
+        "readonly LOG_FILE='{dir}/log'\nreadonly LOCK_DIR='{dir}/lock'\n\
+         readonly OLD_BIN_DST='{dir}/old'\nreadonly OLD_BIN_TMP='{dir}/old.new'\n\
+         removed={removed}\n"
+    );
+    let spec = Harness {
+        defs_from: UNINSTALL,
+        functions: &["path_exists"],
+        from: COMMON,
+        extra: &["print_summary"],
+        prelude: &prelude,
+    };
+    run_functions(
+        &spec,
+        &format!("receipt_forgotten={forgotten}\nprint_summary\necho finished"),
+    )
+}
+
+#[test]
+fn uninstall_summary_says_what_was_done() {
+    let dir = scratch_dir("summary");
+    let head = "\n==> Summary\n";
+    let no_log = format!("There is no log file at {dir}/log.\nfinished\n");
+    let run = |removed, forgotten| {
+        let run = run_uninstall_summary(&dir, removed, forgotten);
+        assert_eq!((run.code, run.err.as_str()), (Some(0), ""), "{run:?}");
+        run.out
+    };
+    // Something removed: uninstalled, whatever else happened.
+    for forgotten in [0, 1] {
+        assert_eq!(
+            run(1, forgotten),
+            format!("{head}fseventsd-watchdog is uninstalled.\n{no_log}")
+        );
+    }
+    // Nothing removed and nothing there.
+    assert_eq!(
+        run(0, 0),
+        format!("{head}Nothing to remove: fseventsd-watchdog is not installed.\n{no_log}")
+    );
+    // Only the receipt was forgotten.
+    assert_eq!(
+        run(0, 1),
+        format!("{head}Forgot the installer receipt.\n{no_log}")
+    );
+    // An old copy (or its temporary name) was left in place: never
+    // "not installed".
+    for old in ["old", "old.new"] {
+        let path = format!("{dir}/{old}");
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(run(0, 0), format!("{head}Nothing removed.\n{no_log}"));
+        assert_eq!(
+            run(0, 1),
+            format!("{head}Forgot the installer receipt.\n{no_log}")
+        );
+        std::fs::remove_dir(&path).unwrap();
+    }
+    // The kept log and lock folder.
+    std::fs::write(format!("{dir}/log"), "x").unwrap();
+    std::fs::create_dir(format!("{dir}/lock")).unwrap();
+    assert_eq!(
+        run(1, 0),
+        format!(
+            "{head}fseventsd-watchdog is uninstalled.\n\
+             Kept the log: {dir}/log\n\
+             Delete it yourself if you no longer want it.\n\
+             Kept the lock folder: {dir}/lock\n\
+             It holds one empty file. macOS clears it the next time the Mac starts,\n\
+             and it does not get in the way of installing again.\n\
+             finished\n"
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2604,8 +2684,20 @@ fn readme_covers_the_required_items() {
     }
     assert!(readme.contains(&plist_path()));
     assert!(readme.contains(&format!("sudo {BINARY_PATH} --check")));
-    // The old location is gone from the instructions; only the line
-    // saying that an upgrade removes the old copy names it.
+    // Install and uninstall remove an old copy only if that is safe,
+    // and the README does not promise more.
+    for needle in [
+        "otherwise it leaves it there, with a message",
+        "Removes an old copy",
+        "assembles the uninstaller",
+        "Copies three files into place",
+        "launchd job file and the uninstaller",
+    ] {
+        assert!(readme.contains(needle), "README must mention `{needle}`");
+    }
+    // The old location is gone from the instructions; only the lines
+    // saying that an upgrade and the uninstaller remove the old copy
+    // name it.
     for gone in [
         "/usr/local/libexec/fseventsd-watchdog --check",
         "If `/usr/local`",
@@ -2616,8 +2708,10 @@ fn readme_covers_the_required_items() {
         .lines()
         .filter(|line| line.contains("/usr/local"))
         .collect();
-    assert_eq!(old_mentions.len(), 1, "{old_mentions:?}");
-    assert!(old_mentions[0].contains("removes"), "{old_mentions:?}");
+    assert_eq!(old_mentions.len(), 2, "{old_mentions:?}");
+    for line in old_mentions {
+        assert!(line.contains("removes"), "{line}");
+    }
 }
 
 // ---- Is the job loaded? Three answers, not two ------------------------
@@ -2643,23 +2737,43 @@ const JOB_FUNCTIONS: &[&str] = &[
 const UNCLEAR_STATUSES: &[u8] = &[1, 2, 3, 5, 37, 64, 112, 114, 125, 126, 127, 137, 143, 255];
 
 /// Runs `tail` in a fresh bash that has `script`'s `die` and
-/// `fail_closed`, common.sh's job functions and `script`'s `extra`
-/// functions defined, with `/bin/launchctl` replaced by a fake that
+/// `fail_closed`, common.sh's job functions and `path_exists`, and
+/// `script`'s `extra` functions defined, with `/bin/launchctl` replaced by a fake that
 /// exits with `statuses` in turn (the last repeating) and `/bin/sleep`
 /// by a counter. The fake counts its calls in `calls`, the sleeps are
 /// counted in `sleeps`.
 fn run_job_functions(script: &str, extra: &[&str], statuses: &[u8], tail: &str) -> ShellRun {
+    run_job_functions_with_bin(
+        script,
+        extra,
+        statuses,
+        "/nonexistent/fseventsd-watchdog",
+        tail,
+    )
+}
+
+/// `run_job_functions` with `BIN_DST` set to `bin`.
+fn run_job_functions_with_bin(
+    script: &str,
+    extra: &[&str],
+    statuses: &[u8],
+    bin: &str,
+    tail: &str,
+) -> ShellRun {
+    assert!(!bin.contains('"'));
     let statuses: Vec<String> = statuses.iter().map(u8::to_string).collect();
     let prelude = format!(
         "readonly LABEL=\"test.label\"\n\
          readonly UNLOAD_WAIT_SECONDS=3\n\
-         readonly BIN_DST=\"/nonexistent/fseventsd-watchdog\"\n\
+         readonly BIN_DST=\"{bin}\"\n\
          statuses=({})\n",
         statuses.join(" ")
     );
+    let mut functions = JOB_FUNCTIONS.to_vec();
+    functions.push("path_exists");
     let spec = Harness {
         defs_from: script,
-        functions: JOB_FUNCTIONS,
+        functions: &functions,
         from: COMMON,
         extra,
         prelude: &prelude,
@@ -2966,7 +3080,7 @@ fn install_exit_handler_never_guesses_and_never_dies() {
             format!(
                 "\nThe install did not finish, and it could not tell whether a watchdog is running\n\
                  (fake_launchctl print system/test.label failed with status {status}).\n\
-                 To find out, run: sudo /nonexistent/fseventsd-watchdog --check\n\
+                 To find out, run: fake_launchctl print system/test.label\n\
                  To finish the install, run ./scripts/install.sh again.\n"
             )
         );
@@ -2980,6 +3094,50 @@ fn install_exit_handler_never_guesses_and_never_dies() {
         let run = run_job_functions(INSTALL, &["on_exit"], &[5], quiet);
         assert_eq!((run.out.as_str(), run.err.as_str()), ("calls=0\n", ""));
     }
+}
+
+#[test]
+fn install_exit_handler_suggests_a_check_that_is_there() {
+    // The handler suggests `sudo <program> --check` only when the
+    // program is installed; otherwise it suggests asking launchd, which
+    // needs no sudo. (In the harness /bin/launchctl reads as
+    // fake_launchctl.)
+    let dir = scratch_dir("exit-hint");
+    let bin = format!("{dir}/fseventsd-watchdog");
+    let missing = format!("{dir}/missing");
+    std::fs::write(&bin, "x").unwrap();
+    let tail = "changing=1\nfail() { return 3; }\nfail || on_exit";
+    let launchd = "fake_launchctl print system/test.label";
+    let check = format!("sudo {bin} --check");
+    for (path, hint) in [(&bin, check.as_str()), (&missing, launchd)] {
+        // Loaded: the job may still be going away.
+        let run = run_job_functions_with_bin(INSTALL, &["on_exit"], &[0], path, tail);
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.err,
+            format!(
+                "\nThe install did not finish. launchd still has a watchdog job loaded.\n\
+                 If it was being stopped, it can be gone within a minute, so check: {hint}\n\
+                 To finish the install, run ./scripts/install.sh again.\n"
+            )
+        );
+        // No clear answer from launchd.
+        let run = run_job_functions_with_bin(INSTALL, &["on_exit"], &[5], path, tail);
+        assert_eq!(run.code, Some(0), "{run:?}");
+        assert_eq!(
+            run.err,
+            format!(
+                "\nThe install did not finish, and it could not tell whether a watchdog is running\n\
+                 (fake_launchctl print system/test.label failed with status 5).\n\
+                 To find out, run: {hint}\n\
+                 To finish the install, run ./scripts/install.sh again.\n"
+            )
+        );
+    }
+    // Without the program, no suggestion needs sudo.
+    let run = run_job_functions_with_bin(INSTALL, &["on_exit"], &[0], &missing, tail);
+    assert!(!run.err.contains("sudo"), "{run:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

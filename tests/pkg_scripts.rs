@@ -33,6 +33,8 @@ const MARKER_SOURCE: &str = "source \"${COMMON_SH:?only scripts/assemble.sh can 
 /// The last lines of the two assembled forms of the helper.
 const TERMINAL_LAST: &str = "main \"$@\"";
 const PACKAGE_LAST: &str = "main --package \"$3\"";
+/// The last line of the install package's preinstall and postinstall.
+const INSTALL_PKG_LAST: &str = "main \"$3\"";
 
 /// The first six lines of every root-run file (Global Constraints).
 const PROLOGUE: [&str; 6] = [
@@ -243,10 +245,11 @@ fn assemble_refuses_a_wrong_argument_count() {
 }
 
 #[test]
-fn assemble_accepts_only_the_two_main_lines() {
-    // The two forms of the helper (spec §4), and nothing else: a last
+fn assemble_accepts_only_the_three_main_lines() {
+    // The two forms of the helper (spec §4) and the install package's
+    // preinstall/postinstall (`main "$3"`), and nothing else: a last
     // line is never a place to add code.
-    for last in [TERMINAL_LAST, PACKAGE_LAST] {
+    for last in [TERMINAL_LAST, PACKAGE_LAST, INSTALL_PKG_LAST] {
         let (output, text) = assembled("last-ok", last);
         assert!(text.ends_with(&format!("\n{last}\n")), "{last}");
         assert_eq!(mode_of(&output), 0o755);
@@ -261,6 +264,10 @@ fn assemble_accepts_only_the_two_main_lines() {
         " main \"$@\"",
         "main --package \"$3\"x",
         "main --package \"$1\"",
+        "main \"$1\"",
+        "main \"$2\"",
+        "main \"$3\" ",
+        "main \"$3\"; . /tmp/x",
         "main \"$@\"\nsource /tmp/x",
         "",
     ] {
@@ -885,6 +892,30 @@ fn forget_receipt_ignores_no_receipt() {
     assert_eq!(r.err, both);
 }
 
+#[test]
+fn forget_receipt_sets_receipt_forgotten_only_when_it_forgot() {
+    let tail = "forget_receipt\necho \"forgotten=${receipt_forgotten}\"";
+    for (pkg_info, forget, output, expected) in [
+        // No receipt: nothing to forget.
+        (1, 0, "", "forgotten=0\n"),
+        // Forgotten.
+        (0, 0, "", "forgotten=1\n"),
+        // The receipt went away in between.
+        (
+            0,
+            1,
+            "No receipt for 'test.pkg.id' found at '/'.",
+            "forgotten=0\n",
+        ),
+        // Any other failure.
+        (0, 1, "pkgutil: permission denied", "forgotten=0\n"),
+    ] {
+        let r = run_helper(&[], &receipt_prelude("", pkg_info, forget, output), tail);
+        assert_eq!(r.code, Some(0), "{r:?}");
+        assert!(r.out.ends_with(expected), "{pkg_info} {forget}: {r:?}");
+    }
+}
+
 /// Scratch stand-ins for every path the helper's uninstall touches.
 struct Installed {
     dir: String,
@@ -959,6 +990,55 @@ fn uninstall_with_nothing_installed_succeeds() {
     assert!(rm_calls(&run.err).is_empty(), "{run:?}");
     assert!(!run.err.contains("--forget"), "{run:?}");
     assert!(messages(&run.err).is_empty(), "{run:?}");
+}
+
+#[test]
+fn helper_summary_with_only_a_receipt_says_it_was_forgotten() {
+    // A receipt with no files (the files were removed some other way):
+    // forgetting it is the one change, and the summary says so instead
+    // of "not installed".
+    let inst = installed("receipt-only");
+    let run = inst.run("113", "PKGINFO_STATUS=0");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(
+        run.out,
+        "fseventsd-watchdog: checking that only root can change the folders the installed files are in\n\
+         fseventsd-watchdog: forgetting the installer receipt test.pkg.id\n\
+         fseventsd-watchdog: forgot the installer receipt\n\
+         finished\n"
+    );
+    assert!(messages(&run.err).is_empty(), "{run:?}");
+}
+
+#[test]
+fn helper_summary_with_an_old_copy_left_does_not_say_not_installed() {
+    // An old copy that was left in place (here: not a plain file) is
+    // still a copy; the summary must not say it is not installed.
+    // remove_old_location has already said why it was left.
+    let inst = installed("old-left");
+    std::fs::create_dir(&inst.old_dst).unwrap();
+    let run = inst.run("113", "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert_eq!(
+        run.out,
+        format!(
+            "fseventsd-watchdog: checking that only root can change the folders the installed files are in\n\
+             fseventsd-watchdog: left {} in place: it is not a plain file; it is not running, so delete it yourself if you want it gone\n\
+             fseventsd-watchdog: nothing removed\n\
+             finished\n",
+            inst.old_dst
+        )
+    );
+    assert!(rm_calls(&run.err).is_empty(), "{run:?}");
+    // The same for the old temporary name.
+    std::fs::remove_dir(&inst.old_dst).unwrap();
+    std::fs::create_dir(&inst.old_tmp).unwrap();
+    let run = inst.run("113", "");
+    assert!(
+        run.out
+            .ends_with("fseventsd-watchdog: nothing removed\nfinished\n"),
+        "{run:?}"
+    );
 }
 
 #[test]

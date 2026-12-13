@@ -62,19 +62,23 @@ with `sudo` (run it as yourself; it asks for `sudo` when it needs it).
 What the installer does, in order. It prints each step as it goes.
 
 1. Makes `sudo` forget any password it still remembers from earlier,
-   then builds the program as you, with `cargo build --release`. That
-   way nothing that runs during the build can act as root. If the build
+   then builds the program as you, with `cargo build --release`, and
+   assembles the uninstaller as you (`scripts/assemble.sh`). That way
+   nothing that runs during the build can act as root. If the build
    fails it stops here, before asking for your password.
 2. Checks that the two install folders, and every folder above them,
    can be changed by root only. If anyone else could write there, they
    could swap the program that root runs, so the installer refuses.
 3. Asks for your password.
 4. Stops the watchdog if one is already installed.
-5. Copies the program and the launchd job file into place, owned by
-   root. It only copies the program this run just built, and it refuses
-   if either file in the repository is a symlink.
+5. Copies three files into place, owned by root: the program, the
+   launchd job file and the uninstaller. It only copies the program and
+   the uninstaller this run just built, and it refuses if any of the
+   three files in the repository is a symlink.
 6. Starts the watchdog and waits for its first log line.
-7. Runs the health check (see below) and shows the result.
+7. Removes an old copy that an earlier version installed, if there is
+   one and that is safe (see below).
+8. Runs the health check (see below) and shows the result.
 
 If a step fails after the old watchdog was stopped, the installer says
 plainly that the watchdog is not running. If the health check fails, the
@@ -100,7 +104,10 @@ anyone but root can change one of the folders above (or a folder above
 them).
 
 On upgrade, the installer removes an old copy in `/usr/local/libexec`,
-where earlier versions installed the program.
+where earlier versions installed the program, if that is safe: it must
+be an ordinary file, and only root may be able to change the folders
+above it; otherwise it leaves it there, with a message. The old copy is
+not running either way.
 
 ### The "Background Items Added" notice
 
@@ -247,8 +254,9 @@ cd ~/Developer/fseventsd-watchdog
 
 Either way, it stops the watchdog and removes the program, the
 uninstaller and the launchd job file, and makes macOS forget the
-installer package's receipt if there is one. It is safe to run more
-than once.
+installer package's receipt if there is one. If an earlier version
+left a copy in `/usr/local/libexec`, it also removes that copy if that
+is safe, as the installer does. It is safe to run more than once.
 
 It keeps two things:
 

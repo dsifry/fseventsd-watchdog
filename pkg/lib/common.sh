@@ -77,6 +77,9 @@ stopped=0
 saw_start=0
 # Set to 1 by remove_old_location once it has removed an old copy.
 old_removed=0
+# Set to 1 by forget_receipt once it has forgotten the installer
+# package's receipt.
+receipt_forgotten=0
 }
 
 # Asks launchd about the watchdog job. Needs no root. Only status 0
@@ -195,9 +198,10 @@ require_file_or_absent() {
 }
 
 # Stops the script unless the path is an ordinary file and not a
-# symlink. Root copies two files out of this repository (the program and
-# the launchd job file); it must copy the file that was built and
-# checked, never whatever a link in the repository points at.
+# symlink. Root copies three files out of this repository (the program,
+# the launchd job file, and the uninstall helper assembled into
+# target/pkg); it must copy the file that was built and checked, never
+# whatever a link in the repository points at.
 # shellcheck disable=SC2329  # not every including script calls it
 require_plain_file() {
   local path="${1}"
@@ -343,7 +347,8 @@ remove_old_location() {
 # asks for a password. "No receipt" from --forget itself (the receipt
 # went away in between) is silent too. Any other failure is one line:
 # the program is already gone, so it does not fail the uninstall. It
-# always returns 0.
+# always returns 0, and sets receipt_forgotten to 1 if it forgot the
+# receipt.
 # shellcheck disable=SC2329  # not every including script calls it
 forget_receipt() {
   local out
@@ -354,6 +359,8 @@ forget_receipt() {
   if
     out="$(${AS_ROOT:+"$AS_ROOT"} /usr/sbin/pkgutil --forget "${PKG_ID}" 2>&1)"
   then
+    # shellcheck disable=SC2034
+    receipt_forgotten=1
     return 0
   fi
   case "${out}" in

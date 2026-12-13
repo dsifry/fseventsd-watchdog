@@ -349,6 +349,7 @@ const GLOBALS: &[&str] = &[
     "stopped=0",
     "saw_start=0",
     "old_removed=0",
+    "receipt_forgotten=0",
 ];
 
 /// The fakes. Each one only accepts the calls the copied functions make

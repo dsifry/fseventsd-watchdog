@@ -14,13 +14,14 @@
 # `# shellcheck shell=bash`), adds LAST_LINE at the end, and writes the
 # result to OUTPUT, mode 0755.
 #
-# LAST_LINE must be exactly `main "$@"` (the installed helper) or
-# `main --package "$3"` (the uninstall package's postinstall); anything
-# else is refused. As a guard against mistakes, it also refuses to write
-# a file in which a line starts with `source` or `.`. That guard reads
-# only each line's first word, so it is not a proof that the result
-# loads nothing at run time: the template and common.sh are reviewed
-# for that.
+# LAST_LINE must be exactly `main "$@"` (the installed helper),
+# `main --package "$3"` (the uninstall package's postinstall) or
+# `main "$3"` (the install package's preinstall and postinstall);
+# anything else is refused. As a guard against mistakes, it also
+# refuses to write a file in which a line starts with `source` or `.`.
+# That guard reads only each line's first word, so it is not a proof
+# that the result loads nothing at run time: the template and common.sh
+# are reviewed for that.
 #
 # Run it as yourself: it only reads the repository and writes OUTPUT
 # (through OUTPUT.tmp, then a rename). scripts/install.sh and
@@ -60,11 +61,11 @@ readonly COMMON="${script_dir}/../pkg/lib/common.sh"
 if [ -z "${OUTPUT}" ]; then
   die "OUTPUT must not be empty"
 fi
-# Only the two main calls; the last line is never a place to add code.
+# Only the three main calls; the last line is never a place to add code.
 # shellcheck disable=SC2016  # the allowed lines are text, not expansions
 case "${LAST_LINE}" in
-  'main "$@"' | 'main --package "$3"') ;;
-  *) die 'LAST_LINE must be exactly main "$@" or main --package "$3"' ;;
+  'main "$@"' | 'main --package "$3"' | 'main "$3"') ;;
+  *) die 'LAST_LINE must be exactly main "$@", main --package "$3" or main "$3"' ;;
 esac
 if [ ! -f "${TEMPLATE}" ]; then
   die "${TEMPLATE} is missing or is not an ordinary file"
