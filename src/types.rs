@@ -86,7 +86,9 @@ impl OsError {
     pub fn hint(&self) -> Option<&'static str> {
         match self {
             OsError::Errno { errno, .. } if *errno == libc::EPERM || *errno == libc::EACCES => {
-                Some("the watchdog must run as root; reinstall with scripts/install.sh")
+                Some(
+                    "the watchdog must run as root: run it with sudo, or reinstall it from https://dsifry.github.io/fseventsd-watchdog/",
+                )
             }
             OsError::Timeout { .. } => Some("the system may be overloaded; it will retry"),
             _ => None,

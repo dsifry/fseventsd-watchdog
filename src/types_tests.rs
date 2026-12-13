@@ -61,7 +61,9 @@ fn sig_variants_differ() {
 #[test]
 fn hints() {
     let errno = |errno| OsError::Errno { op: "kill", errno };
-    let root_hint = Some("the watchdog must run as root; reinstall with scripts/install.sh");
+    let root_hint = Some(
+        "the watchdog must run as root: run it with sudo, or reinstall it from https://dsifry.github.io/fseventsd-watchdog/",
+    );
     assert_eq!(errno(1).hint(), root_hint);
     assert_eq!(errno(13).hint(), root_hint);
     assert_eq!(errno(3).hint(), None);
