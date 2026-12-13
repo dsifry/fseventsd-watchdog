@@ -3,7 +3,10 @@
 #
 # Every action is pinned to a commit SHA (the comment names its tag), the
 # token is read-only, checkouts keep no credentials, and no `${{ }}`
-# expression appears inside a `run:` script. tests/workflows.rs checks this.
+# expression appears inside a `run:` script. Every job restores a cargo
+# cache; only pushes to main save one (pull requests restore main's cache
+# and never write their own). release.yml uses no cache at all.
+# tests/workflows.rs checks this.
 
 name: CI
 
@@ -29,10 +32,24 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest, macos-15, macos-15-intel]
+        # Homebrew has no shellcheck bottle for the Intel image and builds
+        # ghc from source (about an hour), so shellcheck is installed and
+        # required on the arm64 images only. Intel still runs fmt, clippy
+        # and every test; the script tests skip shellcheck there.
+        include:
+          - os: macos-latest
+            shellcheck: "1"
+          - os: macos-15
+            shellcheck: "1"
+          - os: macos-15-intel
+            shellcheck: "0"
+    # Keeps the check names `test (<image>)` (docs/RELEASING.md 3.6).
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
-      # A missing shellcheck fails the script tests instead of skipping them.
-      FSW_REQUIRE_SHELLCHECK: "1"
+      # "1": a missing shellcheck fails the script tests instead of
+      # skipping them.
+      FSW_REQUIRE_SHELLCHECK: ${{ matrix.shellcheck }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,7 +60,13 @@ jobs:
           rustup toolchain install
           rustc --version
 
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install shellcheck
+        if: matrix.shellcheck == '1'
         run: brew install shellcheck
 
       - name: Format
@@ -66,6 +89,10 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -113,6 +140,10 @@ jobs:
         run: |
           rustup toolchain install
           rustc --version
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Universal binary
         run: |

@@ -272,24 +272,138 @@ fn ci_runs_three_images_and_coverage_on_latest() {
     assert_eq!(ci["jobs"]["package"]["runs-on"], s("macos-latest"));
 }
 
+const INTEL: &str = "macos-15-intel";
+
+/// The `shellcheck` flag the matrix `include` gives image `os`.
+fn shellcheck_flag(test: &Yaml, os: &str) -> Yaml {
+    let include = test["strategy"]["matrix"]["include"]
+        .as_vec()
+        .expect("matrix.include");
+    let entries: Vec<&Yaml> = include.iter().filter(|e| e["os"] == s(os)).collect();
+    assert_eq!(entries.len(), 1, "one matrix.include entry for {os}");
+    entries[0]["shellcheck"].clone()
+}
+
+/// Shellcheck is installed and required on every arm64 image. On the
+/// Intel image Homebrew has no shellcheck bottle and builds ghc from
+/// source (about an hour), so there it is neither installed nor required;
+/// fmt, clippy and the tests still run there.
 #[test]
-fn ci_requires_shellcheck() {
+fn ci_requires_shellcheck_except_on_intel() {
     let ci = ci();
     let test = &ci["jobs"]["test"];
-    assert_eq!(test["env"]["FSW_REQUIRE_SHELLCHECK"], s("1"));
-    let runs = step_runs(test);
-    let install = runs
-        .iter()
-        .position(|r| r.trim() == "brew install shellcheck")
-        .expect("a `brew install shellcheck` step");
-    let cargo_test = runs
-        .iter()
-        .position(|r| r.trim() == "cargo test --locked")
-        .expect("a cargo test step");
+    let images = test["strategy"]["matrix"]["os"]
+        .as_vec()
+        .expect("matrix.os");
+    for image in images {
+        let os = image.as_str().expect("image name");
+        let want = if os == INTEL { "0" } else { "1" };
+        assert_eq!(
+            shellcheck_flag(test, os),
+            s(want),
+            "shellcheck flag of {os}"
+        );
+    }
+    let include = test["strategy"]["matrix"]["include"]
+        .as_vec()
+        .expect("matrix.include");
+    assert_eq!(include.len(), images.len(), "an include entry per image");
+    // The flag is not part of the check name: required checks are
+    // `test (<image>)`.
+    assert_eq!(test["name"], s("test (${{ matrix.os }})"));
+    assert_eq!(
+        test["env"]["FSW_REQUIRE_SHELLCHECK"],
+        s("${{ matrix.shellcheck }}")
+    );
+
+    let all = steps(test);
+    let installs: Vec<usize> = (0..all.len())
+        .filter(|&i| {
+            all[i]["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("shellcheck"))
+        })
+        .collect();
+    assert_eq!(installs.len(), 1, "one shellcheck install step");
+    let install = &all[installs[0]];
+    assert_eq!(
+        install["run"].as_str().map(str::trim),
+        Some("brew install shellcheck")
+    );
+    assert_eq!(install["if"], s("matrix.shellcheck == '1'"));
+    let cargo_test = run_index(test, "cargo test --locked");
     assert!(
-        install < cargo_test,
+        installs[0] < cargo_test,
         "shellcheck is installed after the tests"
     );
+    // Nothing else is conditional: Intel still runs fmt, clippy and tests.
+    for (i, st) in all.iter().enumerate() {
+        if i != installs[0] {
+            assert!(st["if"].is_badvalue(), "test step {i} is conditional");
+        }
+    }
+}
+
+const RUST_CACHE: &str = "Swatinem/rust-cache";
+const SAVE_ON_MAIN: &str = "${{ github.ref == 'refs/heads/main' }}";
+
+/// Every CI job that runs cargo restores a cache right after the
+/// toolchain install; only pushes to main save one (decision 1A).
+#[test]
+fn ci_caches_cargo_and_saves_only_on_main() {
+    let ci = ci();
+    for (name, job) in jobs(&ci) {
+        let all = steps(job);
+        let caches: Vec<usize> = (0..all.len())
+            .filter(|&i| {
+                all[i]["uses"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with(&format!("{RUST_CACHE}@")))
+            })
+            .collect();
+        assert_eq!(caches.len(), 1, "job {name}: one rust-cache step");
+        let cache = &all[caches[0]];
+        assert_eq!(
+            cache["with"]["save-if"],
+            s(SAVE_ON_MAIN),
+            "job {name}: save-if"
+        );
+        // Directly after the toolchain install, so before any cargo
+        // (ci_uses_the_toolchain_file puts that install before cargo).
+        let toolchain = run_index(job, "rustup toolchain install");
+        assert_eq!(
+            caches[0],
+            toolchain + 1,
+            "job {name}: the cache step follows the toolchain install"
+        );
+    }
+}
+
+/// A release is built from scratch: no step of release.yml restores or
+/// saves a cache of any kind.
+#[test]
+fn release_uses_no_cache() {
+    let wf = release();
+    for (name, job) in jobs(&wf) {
+        for st in steps(job) {
+            if let Some(u) = st["uses"].as_str() {
+                let lower = u.to_ascii_lowercase();
+                assert!(
+                    !lower.starts_with("actions/cache") && !lower.contains("rust-cache"),
+                    "release job {name} uses a cache: {u}"
+                );
+            }
+            if let Some(with) = st["with"].as_hash() {
+                for key in with.keys() {
+                    let key = key.as_str().expect("with key");
+                    assert!(
+                        !key.to_ascii_lowercase().contains("cache"),
+                        "release job {name} sets a cache input: {key}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The `run` text of each step of `job` that has one, in order.
@@ -1353,9 +1467,6 @@ fn releasing_doc_covers_required_items() {
             "must be public",
             "GitHub Enterprise",
             "required status checks",
-            "test (macos-latest)",
-            "test (macos-15)",
-            "test (macos-15-intel)",
             "`coverage`",
             "`package`",
         ],
@@ -1401,7 +1512,6 @@ fn releasing_doc_covers_required_items() {
         "RELEASING.md (Apple and GitHub facts)",
         &doc,
         &[
-            "G2 Sub-CA (Xcode 11.4.1 or later)",
             "2027-02-01",
             "openssl x509 -noout -issuer",
             "one year",
@@ -1435,16 +1545,33 @@ fn releasing_doc_covers_required_items() {
             "expand **Issuer Name**, and read **Organizational Unit**: `G2` is current; `Apple Certification Authority` is the old intermediary, so replace the certificate",
             "Do not read it from the **Developer ID Certification Authority** entry itself",
             "A step near the end prints \"Trial run passed:",
+            // 3.6: Intel runs everywhere but is not a required check.
+            "required status checks (the job names from `ci.yml`; each appears after it has run once): `test (macos-latest)`, `test (macos-15)`, `coverage` and `package`.",
+            "`test (macos-15-intel)` still runs on every pull request and push to `main`, but is not a required check: Intel runners are scarce",
+            "A release still needs the whole `ci.yml` run on `main` to pass, Intel included, because `release.yml` checks the run's conclusion.",
+            // 2.2 as Apple shows it on 2026-12-13: G2 with no choice, no
+            // CSR reuse, and the Keychain Access workaround.
+            "Certificates are issued from the Developer ID G2 intermediary certificate authority (Sub-CA)",
+            "there is nothing to choose",
+            "The uploaded CSR file has already been used to generate another certificate",
+            "make a new request file for each certificate",
+            "The specified item could not be found in the keychain",
+            "select **login** → **My Certificates**",
+            "click an empty area of the list so that nothing is selected",
+            "older intermediary, which expires on 2027-02-01",
         ],
     );
     for stale in [
+        "choose **G2 Sub-CA",
+        "choose G2 Sub-CA",
+        "Developer ID Certificate Intermediary, choose",
         "five years",
         "stay valid after the certificate expires",
         "shows the same.",
         "or similar",
         "Its last step prints",
     ] {
-        assert!(!doc.contains(stale), "RELEASING.md still says {stale:?}");
+        assert!(!flat.contains(stale), "RELEASING.md still says {stale:?}");
     }
     // The page placeholders only (decision F1): no real Team ID shapes
     // other than the spec's documented example.

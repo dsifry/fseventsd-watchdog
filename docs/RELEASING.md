@@ -80,16 +80,21 @@ binary) and **Developer ID Installer** (signs the packages). For each one:
 1. On your Mac, open **Keychain Access → Keychain Access menu →
    Certificate Assistant → Request a Certificate From a Certificate
    Authority**. Enter your email, leave CA Email empty, choose **Saved to
-   disk**, and save the `.certSigningRequest` file.
+   disk**, and save the `.certSigningRequest` file. Apple accepts each
+   request file once: a second upload fails with "The uploaded CSR file
+   has already been used to generate another certificate", so make a
+   new request file for each certificate.
+
+   If Certificate Assistant says "The specified item could not be found
+   in the keychain", select **login** → **My Certificates** in the
+   Keychain Access sidebar, click an empty area of the list so that
+   nothing is selected, and open Certificate Assistant again.
 2. At <https://developer.apple.com/account/resources/certificates/list>,
    click **+**, choose **Developer ID Application** (the second time,
-   **Developer ID Installer**). When Apple asks for the Developer ID
-   Certificate Intermediary, choose
-   **G2 Sub-CA (Xcode 11.4.1 or later)**. Any other choice may issue
-   the certificate from the older intermediary, which expires on
-   2027-02-01; after that date, packages signed with a certificate from
-   it no longer install. Upload the request and download the `.cer`
-   file.
+   **Developer ID Installer**). Apple shows the notice "Certificates are
+   issued from the Developer ID G2 intermediary certificate authority
+   (Sub-CA)…"; there is nothing to choose. Upload the request and
+   download the `.cer` file.
 3. Double-click the `.cer` file to add it to your login keychain.
 4. Check that each certificate was issued by the G2 intermediary:
 
@@ -100,10 +105,13 @@ binary) and **Developer ID Installer** (signs the packages). For each one:
 
    The issuer must be the G2 intermediary:
    `CN=Developer ID Certification Authority` with `OU=G2`. An issuer
-   with `OU=Apple Certification Authority` is the old intermediary:
-   create the certificate again and choose G2 Sub-CA. (`openssl x509`
-   reads the first certificate of the list; if you have several, check
-   the new one in Keychain Access.)
+   with `OU=Apple Certification Authority` is the older intermediary,
+   which expires on 2027-02-01; after that date, packages signed with a
+   certificate from it no longer install. Apple issues new certificates
+   from G2 only, so this matters for a certificate you already had:
+   create a new one (with a new request file). (`openssl x509` reads the
+   first certificate of the list; if you have several, check the new one
+   in Keychain Access.)
 
    In Keychain Access, the **Issued by** line shows only the common
    name, which is the same for both intermediaries. Double-click your
@@ -259,8 +267,12 @@ active, with:
 - **Require a pull request before merging.**
 - **Require status checks to pass**, with these required status checks
   (the job names from `ci.yml`; each appears after it has run once):
-  `test (macos-latest)`, `test (macos-15)`, `test (macos-15-intel)`,
-  `coverage` and `package`.
+  `test (macos-latest)`, `test (macos-15)`, `coverage` and `package`.
+  `test (macos-15-intel)` still runs on every pull request and push to
+  `main`, but is not a required check: Intel runners are scarce, and a
+  pull request should not wait for one. A release still needs the whole
+  `ci.yml` run on `main` to pass, Intel included, because `release.yml`
+  checks the run's conclusion.
 - **Block force pushes** (no force-push to `main`).
 - **Restrict deletions.**
 
