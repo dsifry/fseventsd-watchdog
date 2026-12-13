@@ -448,6 +448,12 @@ fake_awk() {
       fi
       return "${START_STATUS}"
       ;;
+    '{ print "fseventsd-watchdog: check: " $0 }')
+      local line
+      while IFS= read -r line; do
+        printf 'fseventsd-watchdog: check: %s\n' "${line}"
+      done
+      ;;
     *) exit 97 ;;
   esac
 }
@@ -490,7 +496,9 @@ fake_env() {
 /// 97. `fake_sudo` records and runs its arguments (`AS_ROOT=fake_sudo`
 /// for the source-script form). `fake_awk` prints `LOG_LINES` for the
 /// line count and returns `START_STATUS` for the start-line search, except that from
-/// probe number `START_FOUND_AT` (when above 0) on it returns 0.
+/// probe number `START_FOUND_AT` (when above 0) on it returns 0. For the
+/// postinstall's health-check program it prefixes each line it reads,
+/// as the real one does.
 /// `fake_pkgutil` accepts only `--pkg-info`/`--forget` of `PKG_ID`: it
 /// returns `PKGINFO_STATUS` (default 1: no receipt) for `--pkg-info`,
 /// and prints `FORGET_OUTPUT` (if set) and returns `FORGET_STATUS` for

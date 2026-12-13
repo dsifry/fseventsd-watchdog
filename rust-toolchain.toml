@@ -1,0 +1,7 @@
+# The toolchain for local builds, CI and the release workflow: the same
+# version, components and targets everywhere (spec §7, §9).
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+profile = "minimal"

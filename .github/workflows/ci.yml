@@ -1,5 +1,9 @@
-# CI Pipeline — toolchain, (Node: lint, typecheck), test with coverage
-# Scaffolded by metaswarm /setup. Customize for your project.
+# CI: tests on three macOS images, the coverage gate, and an unsigned
+# package build that is inspected but never installed (spec §7).
+#
+# Every action is pinned to a commit SHA (the comment names its tag), the
+# token is read-only, checkouts keep no credentials, and no `${{ }}`
+# expression appears inside a `run:` script. tests/workflows.rs checks this.
 
 name: CI
 
@@ -9,27 +13,63 @@ on:
   # Every pull request is checked, whatever branch it targets.
   pull_request:
 
+permissions:
+  contents: read
+
+# bash -eo pipefail, as in release.yml.
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  ci:
-    name: CI checks
-    # macOS-only APIs (proc_pid_rusage, launchctl), so a macOS runner is required.
-    runs-on: macos-latest
+  test:
+    # macOS-only APIs (proc_pid_rusage, launchctl), so macOS runners are
+    # required. The OS contract tests run on each supported image.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      # A missing shellcheck fails the script tests instead of skipping them.
+      FSW_REQUIRE_SHELLCHECK: "1"
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy, llvm-tools-preview
+          persist-credentials: false
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Install shellcheck
+        run: brew install shellcheck
 
       - name: Format
         run: cargo fmt --all --check
 
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+  coverage:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
 
       - name: Test with coverage
         run: |
@@ -57,3 +97,70 @@ jobs:
             echo "Error: no .coverage-thresholds.json; run /setup to create it"
             exit 1
           fi
+
+  package:
+    # Builds the universal binary and both packages unsigned, then
+    # inspects them. Nothing is signed or installed.
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      - name: Universal binary
+        run: |
+          cargo build --target aarch64-apple-darwin --release --locked
+          cargo build --target x86_64-apple-darwin --release --locked
+          mkdir -p "$RUNNER_TEMP/universal"
+          lipo -create \
+            target/aarch64-apple-darwin/release/fseventsd-watchdog \
+            target/x86_64-apple-darwin/release/fseventsd-watchdog \
+            -output "$RUNNER_TEMP/universal/fseventsd-watchdog"
+          archs=$(lipo -archs "$RUNNER_TEMP/universal/fseventsd-watchdog" | tr ' ' '\n' | sort | paste -sd ' ' -)
+          if [ "$archs" != "arm64 x86_64" ]; then
+            echo "fseventsd-watchdog: the universal binary has architectures: $archs" >&2
+            exit 1
+          fi
+
+      - name: Unsigned packages
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          scripts/build-pkg.sh "$version" "$RUNNER_TEMP/universal/fseventsd-watchdog" "$RUNNER_TEMP/dist"
+
+      - name: Inspect the packages
+        run: |
+          f="$RUNNER_TEMP/expanded-full"
+          x="$RUNNER_TEMP/expanded-install"
+          y="$RUNNER_TEMP/expanded-uninstall"
+          pkgutil --expand-full "$RUNNER_TEMP/dist/fseventsd-watchdog.pkg" "$f"
+          archs=$(lipo -archs "$f/component.pkg/Payload/Library/PrivilegedHelperTools/fseventsd-watchdog" | tr ' ' '\n' | sort | paste -sd ' ' -)
+          if [ "$archs" != "arm64 x86_64" ]; then
+            echo "fseventsd-watchdog: the packaged binary has architectures: $archs" >&2
+            exit 1
+          fi
+
+          pkgutil --expand "$RUNNER_TEMP/dist/fseventsd-watchdog.pkg" "$x"
+          pkgutil --expand "$RUNNER_TEMP/dist/Uninstall-fseventsd-watchdog.pkg" "$y"
+          # Unfiltered: the shipped packages must have no AppleDouble entries.
+          bom=$(lsbom -s "$x/component.pkg/Bom")
+          found=$(find "$x" "$y" -name '._*')
+          if printf '%s\n' "$bom" | grep -E '(^|/)\._' || [ -n "$found" ]; then
+            printf '%s\n' "$found"
+            echo "fseventsd-watchdog: the package contains AppleDouble ._ entries" >&2
+            exit 1
+          fi
+          # The uninstall component has no payload, so it has no Bom.
+          if [ -e "$y/uninstall-component.pkg/Bom" ] || [ -e "$y/uninstall-component.pkg/Payload" ]; then
+            echo "fseventsd-watchdog: the uninstall package has a payload; it must have none" >&2
+            exit 1
+          fi
+
+      - name: Package tests
+        run: cargo test --locked --test pkg_build

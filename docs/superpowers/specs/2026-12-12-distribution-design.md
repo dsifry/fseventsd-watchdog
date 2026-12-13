@@ -602,9 +602,11 @@ requires the tagged commit to be on `main`.
   (`docs/RELEASING.md`), then pushes a trial tag, approves the run, tries the package and deletes
   the tag (DC10).
 - H2. Content review list → the user decides → the user makes the repo public.
-- H3. First draft release → the user installs and tests it (Testing, Manual) → publishes.
+- H3. First draft release → the user installs and tests it (Testing, Manual). The draft stays
+  unpublished until the page is live (user decision 2026-12-13: the installer panes link to it).
 - H4. The user enables Pages with "GitHub Actions" as the source, sets `PAGES_ENABLED=true`, and
-  runs `pages.yml` once by hand so the page is live (after H3).
+  runs `pages.yml` once by hand so the page is live (after H3's testing); then publishes the
+  draft (`docs/RELEASING.md` part 7).
 
 ## Builder's calls (settled during the builder check)
 
