@@ -25,9 +25,13 @@ use support::{
 
 /// Where the installed binary lives (plan, Global Constraints). It is
 /// not in `Config` because the daemon never needs its own path.
-const BINARY_PATH: &str = "/usr/local/libexec/fseventsd-watchdog";
+const BINARY_PATH: &str = "/Library/PrivilegedHelperTools/fseventsd-watchdog";
 /// The directory the binary is installed into.
-const BINARY_DIR: &str = "/usr/local/libexec";
+const BINARY_DIR: &str = "/Library/PrivilegedHelperTools";
+/// Where versions before the move installed the binary, and the temp
+/// name an interrupted install there could have left (DC7).
+const OLD_BINARY_PATH: &str = "/usr/local/libexec/fseventsd-watchdog";
+const OLD_BINARY_TMP: &str = "/usr/local/libexec/.fseventsd-watchdog.new";
 /// The directory launchd reads system daemons from.
 const PLIST_DIR: &str = "/Library/LaunchDaemons";
 
@@ -62,6 +66,7 @@ const COMMON_FUNCTIONS: &[&str] = &[
     "planned",
     "stop_job",
     "start_job_and_wait_for_start_line",
+    "remove_old_location",
 ];
 
 /// The constants `common.sh` holds; no including script repeats them.
@@ -78,7 +83,13 @@ const COMMON_CONSTANTS: &[&str] = &[
     "UNLOAD_WAIT_SECONDS",
     "START_WAIT_SECONDS",
     "LAUNCHCTL_NO_SUCH_JOB",
+    "OLD_BIN_DST",
+    "OLD_BIN_TMP",
 ];
+
+/// The uninstaller's check that it runs from its own repository, so the
+/// common.sh it loads is the one beside it.
+const UNINSTALL_REPO_CHECK: &str = "[ \"${REPO_DIR}/scripts/uninstall.sh\" -ef \"${running_script}\" ] && [ -f \"${REPO_DIR}/pkg/lib/common.sh\" ] || die \"run this from the fseventsd-watchdog repository (scripts/uninstall.sh)\"";
 
 const SC2329: &str = "# shellcheck disable=SC2329  # not every including script calls it";
 const SC2034: &str = "# shellcheck disable=SC2034";
@@ -412,6 +423,8 @@ fn paths_match_production() {
     let common = read(COMMON);
     assert_eq!(constant(&common, "LABEL"), PRODUCTION.own_label);
     assert_eq!(constant(&common, "BIN_DST"), BINARY_PATH);
+    // The job runs the file the scripts install.
+    assert_eq!(value("ProgramArguments.0"), constant(&common, "BIN_DST"));
     assert_eq!(constant(&common, "PLIST_DST"), plist_path());
     assert_eq!(constant(&common, "LOG_FILE"), PRODUCTION.log_file);
     // launchctl is called by the same absolute path the daemon uses.
@@ -426,6 +439,13 @@ fn paths_match_production() {
     let bin_tmp = constant(&common, "BIN_TMP");
     let plist_tmp = constant(&common, "PLIST_TMP");
     assert_eq!(bin_tmp, format!("{BINARY_DIR}/.fseventsd-watchdog.new"));
+    assert_eq!(
+        bin_tmp,
+        "/Library/PrivilegedHelperTools/.fseventsd-watchdog.new"
+    );
+    // The old location, which only remove_old_location looks at.
+    assert_eq!(constant(&common, "OLD_BIN_DST"), OLD_BINARY_PATH);
+    assert_eq!(constant(&common, "OLD_BIN_TMP"), OLD_BINARY_TMP);
     assert_eq!(
         plist_tmp,
         format!("{PLIST_DIR}/.{}.new", PRODUCTION.own_label)
@@ -455,7 +475,13 @@ fn source_scripts_source_common_and_define_none_of_its_functions() {
         // lets shellcheck -x follow it right above.
         let source = only_line(&text, SOURCE_COMMON);
         assert_eq!(lines[source - 1], SOURCE_COMMON, "{script}");
-        assert_eq!(lines_with(&text, "common.sh"), [source], "{script}");
+        // (The uninstaller also checks, just before, that common.sh is
+        // there; see uninstall_refuses_a_copy_outside_its_repository.)
+        let mentions: Vec<usize> = lines_with(&text, "common.sh")
+            .into_iter()
+            .filter(|&n| lines[n - 1] != UNINSTALL_REPO_CHECK)
+            .collect();
+        assert_eq!(mentions, [source], "{script}");
         assert_eq!(lines[source - 2], SOURCE_DIRECTIVE, "{script}");
         // Everything common.sh expects from its includer comes first.
         for def in [
@@ -498,6 +524,44 @@ fn source_scripts_source_common_and_define_none_of_its_functions() {
         resolutions.push(lines[from - 1..to].join("\n"));
     }
     assert_eq!(resolutions[0], resolutions[1]);
+}
+
+#[test]
+fn uninstall_refuses_a_copy_outside_its_repository() {
+    // The uninstaller loads common.sh from the folder above its own. A
+    // copy of it (or a link to it) elsewhere would load whatever sits
+    // above that copy, so it refuses unless the file that runs is the
+    // repository's own scripts/uninstall.sh and common.sh is there.
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let check = only_line(&uninstall, "-ef ");
+    assert_eq!(lines[check - 1], UNINSTALL_REPO_CHECK, "unconditional");
+    assert!(only_line(&uninstall, "die() {") < check);
+    // The running file, as an absolute path: BASH_SOURCE may be relative
+    // to the folder the user was in, and the script has since changed to
+    // the repository (cd sets OLDPWD to the folder it left).
+    let repo = only_line(&uninstall, "readonly REPO_DIR=\"${PWD}\"");
+    let which = only_line(&uninstall, "case \"${BASH_SOURCE[0]}\" in");
+    assert_eq!(
+        lines[which - 1..which + 3],
+        [
+            "case \"${BASH_SOURCE[0]}\" in",
+            "  /*) running_script=\"${BASH_SOURCE[0]}\" ;;",
+            "  *) running_script=\"${OLDPWD}/${BASH_SOURCE[0]}\" ;;",
+            "esac",
+        ]
+    );
+    assert!(repo < which && which + 3 < check);
+    // Nothing runs between the check and the source line.
+    let source = only_line(&uninstall, SOURCE_COMMON);
+    assert!(check < source);
+    assert!(
+        lines[check..source - 1]
+            .iter()
+            .all(|line| code_of(line).trim().is_empty()),
+        "{:?}",
+        &lines[check..source - 1]
+    );
 }
 
 #[test]
@@ -622,9 +686,9 @@ fn common_root_commands_use_as_root() {
 
 /// The prelude for runs of `stop_job`: the plist path, a short wait and
 /// the `print` statuses.
-fn stop_prelude(statuses: &str, as_root: &str) -> String {
+fn stop_prelude(plist: &str, statuses: &str, as_root: &str) -> String {
     format!(
-        "readonly UNLOAD_WAIT_SECONDS=3\nreadonly PLIST_DST=\"/nonexistent/test.plist\"\nstatuses=({statuses})\nAS_ROOT=\"{as_root}\"\n"
+        "readonly UNLOAD_WAIT_SECONDS=3\nreadonly PLIST_DST='{plist}'\nstatuses=({statuses})\nAS_ROOT=\"{as_root}\"\n"
     )
 }
 
@@ -647,10 +711,15 @@ fn stop_job_boots_out_by_path_only_when_plist_planned() {
         "stop_job",
     ];
     let print = "launchctl print system/test.label";
+    // A plist that is a symlink: root would follow it if it booted out
+    // by that path, so it is booted out by label even when planned.
+    let dir = scratch_dir("stop-link");
+    let link = format!("{dir}/link.plist");
+    std::os::unix::fs::symlink(format!("{dir}/elsewhere.plist"), &link).unwrap();
     for as_root in ["", "fake_sudo"] {
         for defs in [INSTALL, UNINSTALL] {
-            let run = |planned: &str, statuses: &str| {
-                let prelude = stop_prelude(statuses, as_root);
+            let run_with = |plist: &str, planned: &str, statuses: &str| {
+                let prelude = stop_prelude(plist, statuses, as_root);
                 let spec = Harness {
                     defs_from: defs,
                     functions,
@@ -664,6 +733,17 @@ fn stop_job_boots_out_by_path_only_when_plist_planned() {
                 );
                 run_functions(&spec, &tail)
             };
+            let run = |planned: &str, statuses: &str| {
+                run_with("/nonexistent/test.plist", planned, statuses)
+            };
+            let r = run_with(&link, &format!(":{link}:"), "0 0 113");
+            assert_eq!(r.code, Some(0), "{r:?}");
+            assert_eq!(
+                launchctl_calls(&r),
+                [print, print, "launchctl bootout system/test.label", print],
+                "{r:?}"
+            );
+            assert!(r.out.ends_with("stopped=1\n"), "{r:?}");
             // The plist was planned (its folders passed the check).
             let r = run(":/nonexistent/test.plist:", "0 113");
             assert_eq!(r.code, Some(0), "{r:?}");
@@ -716,6 +796,7 @@ fn stop_job_boots_out_by_path_only_when_plist_planned() {
             assert!(!r.out.contains("stopped="), "{r:?}");
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -1046,6 +1127,37 @@ fn install_has_euid_and_tty_guards() {
     assert!(read(INSTALL).contains("run as yourself from Terminal; it asks for sudo when needed"));
 }
 
+/// The common.sh functions that run a root command (through `AS_ROOT`),
+/// and every function that calls one of them, directly or not.
+fn rooted_functions(common: &str) -> Vec<String> {
+    let defined = defined_functions(common);
+    let mut rooted: Vec<String> = defined
+        .iter()
+        .filter(|(_, name)| function_body(common, name).contains(AS_ROOT))
+        .map(|(_, name)| name.clone())
+        .collect();
+    for name in ["stop_job", "remove_old_location"] {
+        assert!(rooted.contains(&name.to_owned()), "{rooted:?}");
+    }
+    loop {
+        let more: Vec<String> = defined
+            .iter()
+            .map(|(_, name)| name.clone())
+            .filter(|name| {
+                !rooted.contains(name)
+                    && rooted
+                        .iter()
+                        .any(|r| calls(&function_body(common, name), r))
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        rooted.extend(more);
+    }
+    rooted
+}
+
 #[test]
 fn install_refuses_directories_others_can_write() {
     let install = read(INSTALL);
@@ -1068,69 +1180,49 @@ fn install_refuses_directories_others_can_write() {
     assert!(common.lines().nth(shape).unwrap().contains("*) die"));
 
     // Both install directories and every parent are checked before the
-    // first sudo: the ones that always exist in one loop, and
-    // /usr/local (which a fresh Mac may not have) right after it, when
-    // it is there.
+    // first sudo: the ones that always exist in one loop, and the
+    // binary's folder (which an older Mac may not have) right after it,
+    // when it is there. Nothing under /usr is checked or created any more.
+    let lines: Vec<&str> = install.lines().collect();
     let first_sudo = first_root_sudo(&install);
-    let parents = only_line(
-        &install,
-        "for dir in \"/\" \"/usr\" \"/Library\" \"${PLIST_DIR}\"; do",
-    );
+    let loop_line = "for dir in \"/\" \"/Library\" \"${PLIST_DIR}\"; do";
+    let parents = only_line(&install, loop_line);
+    assert_eq!(lines[parents - 1], loop_line);
     assert!(parents < first_sudo);
+    assert_eq!(lines[parents], "  require_root_only_dir \"${dir}\"");
     assert!(
-        install
-            .lines()
-            .nth(parents)
-            .unwrap()
-            .contains("require_root_only_dir \"${dir}\"")
+        !install.contains("USR_LOCAL"),
+        "the /usr/local logic is gone"
     );
-    assert_eq!(constant(&install, "USR_LOCAL"), "/usr/local");
-    assert_eq!(
-        format!("{}/libexec", constant(&install, "USR_LOCAL")),
-        BINARY_DIR,
-        "/usr/local is the folder right above the binary's"
+    assert!(
+        !install.contains("\"/usr\""),
+        "/usr is not an install folder"
     );
-    let local_checks = lines_with(&install, "require_root_only_dir \"${USR_LOCAL}\"");
-    assert_eq!(
-        local_checks.len(),
-        2,
-        "before sudo when present, and after it may have been created"
-    );
-    assert!(parents < local_checks[0] && local_checks[0] < first_sudo);
-    assert_eq!(
-        install.lines().nth(local_checks[0] - 2).unwrap(),
-        "if [ -e \"${USR_LOCAL}\" ] || [ -L \"${USR_LOCAL}\" ]; then",
-        "a symlink there is checked (and refused), not taken for missing"
-    );
+    assert!(!install.contains("/usr/local"), "nothing under /usr/local");
 
     // The binary's directory may have to be created first, so it is
     // checked (again) after that and before anything is written to it.
     let checks = lines_with(&install, "require_root_only_dir \"${BIN_DIR}\"");
     assert_eq!(checks.len(), 2, "before sudo when present, and after mkdir");
-    assert!(checks[0] < first_sudo);
+    assert!(parents < checks[0] && checks[0] < first_sudo);
+    assert_eq!(
+        lines[checks[0] - 2],
+        "if [ -e \"${BIN_DIR}\" ] || [ -L \"${BIN_DIR}\" ]; then",
+        "a symlink there is checked (and refused), not taken for missing"
+    );
+    // A missing folder is created by root, root:wheel 1755 (macOS's own
+    // mode for it), only after / and /Library passed the check, and is
+    // then checked like one that was already there.
     let created = only_line(
         &install,
-        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${BIN_DIR}\"",
+        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 1755 \"${BIN_DIR}\"",
     );
+    assert_eq!(lines[created - 3], "if [ ! -e \"${BIN_DIR}\" ]; then");
+    assert!(parents < created && first_sudo < created);
     assert!(created < checks[1]);
-
-    // A missing /usr/local is created by root, as root:wheel 0755, and
-    // only after the folders above it (/ and /usr) passed the check.
-    // It is then checked like one that was already there, before
-    // anything is created inside it.
-    let local_created = only_line(
-        &install,
-        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"${USR_LOCAL}\"",
-    );
     assert_eq!(
-        install.lines().nth(local_created - 3).unwrap(),
-        "if [ ! -e \"${USR_LOCAL}\" ]; then"
-    );
-    assert!(parents < local_created && first_sudo < local_created);
-    assert!(local_created < local_checks[1] && local_checks[1] < created);
-    assert_eq!(
-        install.lines().nth(local_checks[1] - 1).unwrap(),
-        "require_root_only_dir \"${USR_LOCAL}\"",
+        lines[checks[1] - 1],
+        "require_root_only_dir \"${BIN_DIR}\"",
         "the check after creating is unconditional"
     );
 
@@ -1144,6 +1236,7 @@ fn install_refuses_directories_others_can_write() {
         "\"${BUILT}\" \"${BIN_TMP}\"",
         "stop_job \"",
         "start_job_and_wait_for_start_line",
+        "remove_old_location",
     ] {
         for line in lines_with(&install, effect) {
             let text = install.lines().nth(line - 1).unwrap();
@@ -1165,30 +1258,7 @@ fn install_refuses_directories_others_can_write() {
     // common.sh's root commands sit in function bodies, so their place
     // in common.sh says nothing; what counts is where the installer
     // calls those functions (or a function that calls them).
-    let defined = defined_functions(&common);
-    let mut rooted: Vec<String> = defined
-        .iter()
-        .filter(|(_, name)| function_body(&common, name).contains(AS_ROOT))
-        .map(|(_, name)| name.clone())
-        .collect();
-    assert!(rooted.contains(&"stop_job".to_owned()), "{rooted:?}");
-    loop {
-        let more: Vec<String> = defined
-            .iter()
-            .map(|(_, name)| name.clone())
-            .filter(|name| {
-                !rooted.contains(name)
-                    && rooted
-                        .iter()
-                        .any(|r| calls(&function_body(&common, name), r))
-            })
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        rooted.extend(more);
-    }
-    for name in &rooted {
+    for name in &rooted_functions(&common) {
         for line in call_lines(&install, name) {
             assert!(
                 line > last_check,
@@ -1220,9 +1290,10 @@ fn install_stops_the_old_job_by_plist_path() {
     // root-only check.
     let by_path = body_line(&stop, BOOTOUT_BY_PATH);
     assert_eq!(lines[by_path].trim(), BOOTOUT_BY_PATH);
+    // And only if the plist is not a symlink, which root would follow.
     assert_eq!(
         lines[by_path - 1].trim(),
-        "if planned \"${PLIST_DST}\"; then"
+        "if planned \"${PLIST_DST}\" && [ ! -L \"${PLIST_DST}\" ]; then"
     );
     // The fallback by label exists only for a job whose plist is gone
     // or was loaded from somewhere else, and comes after the path form.
@@ -1262,20 +1333,15 @@ fn install_binary_goes_to_temp_name_then_mv() {
     assert!(rename < plist_copy && plist_copy < plist_rename);
 
     // Nothing else writes the destinations: the only `install` and `mv`
-    // lines are the ones above plus the creation of the two folders
-    // that may be missing (/usr/local and the binary's folder in it).
-    let made_dirs: Vec<usize> = ["${USR_LOCAL}", "${BIN_DIR}"]
-        .iter()
-        .map(|dir| {
-            only_line(
-                &install,
-                &format!("/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 \"{dir}\""),
-            )
-        })
-        .collect();
+    // lines are the ones above plus the creation of the binary's folder,
+    // which may be missing.
+    let made_dir = only_line(
+        &install,
+        "/usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 1755 \"${BIN_DIR}\"",
+    );
     assert_eq!(
         code_lines_with(&install, "/usr/bin/install "),
-        [made_dirs[0], made_dirs[1], copy, plist_copy]
+        [made_dir, copy, plist_copy]
     );
     assert_eq!(code_lines_with(&install, "/bin/mv ").len(), 2);
     assert!(code_lines_with(&install, "/bin/cp ").is_empty());
@@ -1547,7 +1613,7 @@ fn stat_calls(run: &ShellRun) -> Vec<&str> {
 }
 
 const CHECK_BINARY: &str =
-    "require_root_only_parents \"/usr/local/libexec/fseventsd-watchdog\"\necho after";
+    "require_root_only_parents \"/Library/PrivilegedHelperTools/fseventsd-watchdog\"\necho after";
 
 #[test]
 fn uninstall_checks_every_folder_above_a_file_from_the_root_down() {
@@ -1559,7 +1625,7 @@ fn uninstall_checks_every_folder_above_a_file_from_the_root_down() {
     );
     assert_eq!(
         stat_calls(&run),
-        ["/", "/usr", "/usr/local", "/usr/local/libexec"]
+        ["/", "/Library", "/Library/PrivilegedHelperTools"]
     );
 
     let plist = "require_root_only_parents \"/Library/LaunchDaemons/x.plist\"\necho after";
@@ -1629,7 +1695,7 @@ fn uninstall_refuses_each_kind_of_folder_others_could_change() {
     ];
     // Wherever in the path the odd folder is: the top, the middle, or
     // the folder the file is in.
-    let chain = ["/", "/usr", "/usr/local", "/usr/local/libexec"];
+    let chain = ["/", "/Library", "/Library/PrivilegedHelperTools"];
     for (depth, path) in chain.iter().enumerate() {
         for (name, stat, acl, words) in cases {
             let odd = OddDir {
@@ -1821,6 +1887,478 @@ fn uninstall_checks_folders_before_it_stops_or_removes_anything() {
 }
 
 #[test]
+fn uninstall_runs_no_root_sequence_before_the_plan() {
+    // Like the installer's check after its folder checks: every call of
+    // a common.sh function that runs a root command (or calls one that
+    // does) comes after the plan, so "nothing was stopped or removed" is
+    // true when the plan refuses a folder.
+    let uninstall = read(UNINSTALL);
+    let common = read(COMMON);
+    let plan = only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
+    let rooted = rooted_functions(&common);
+    for name in &rooted {
+        for line in call_lines(&uninstall, name) {
+            assert!(line > plan, "`{name}` (line {line}) comes before the plan");
+        }
+    }
+    for name in ["stop_job", "remove_old_location"] {
+        assert!(!call_lines(&uninstall, name).is_empty(), "{name}");
+    }
+}
+
+// ---- The old location (/usr/local/libexec) -----------------------------
+//
+// Versions before the move installed the program in /usr/local/libexec.
+// Both routes remove a copy left there, but only through
+// remove_old_location: never through plan_removal, whose refusal would
+// stop the whole run (decision 13 A). An old copy that is not safe to
+// remove is left, with a message, and the run goes on.
+
+/// The functions `remove_old_location` needs, in the order they are
+/// defined.
+const OLD_LOCATION_FUNCTIONS: &[&str] = &[
+    "path_exists",
+    "require_root_only_dir",
+    "require_root_only_parents",
+    "remove_old_location",
+];
+
+/// The `old_removed` global, as common.sh sets it at the top level (the
+/// harness does not copy it by itself).
+fn old_removed_global() -> &'static str {
+    let line = "old_removed=0";
+    let common = read(COMMON);
+    assert_eq!(
+        common.lines().filter(|l| *l == line).count(),
+        1,
+        "{COMMON}: one top-level `{line}` line"
+    );
+    line
+}
+
+/// A scratch folder standing in for /usr/local/libexec: the old binary
+/// and the old temp name in it (neither created yet).
+struct OldLocation {
+    dir: String,
+    dst: String,
+    tmp: String,
+}
+
+fn old_location(name: &str) -> OldLocation {
+    let dir = scratch_dir(name);
+    OldLocation {
+        dst: format!("{dir}/fseventsd-watchdog"),
+        tmp: format!("{dir}/.fseventsd-watchdog.new"),
+        dir,
+    }
+}
+
+/// Runs `remove_old_location` (stderr merged into stdout, so the order of
+/// messages and fake calls shows) with `defs`'s `die`/`step`, the old
+/// paths pointing into `old`, and `extra` prelude lines. The last line
+/// of the output says it returned, and `old_removed`.
+fn run_remove_old_location(
+    defs: &str,
+    old: &OldLocation,
+    as_root: &str,
+    odd: Option<&OddDir<'_>>,
+    extra: &str,
+) -> ShellRun {
+    let prelude = format!(
+        "{}readonly OLD_BIN_DST='{}'\nreadonly OLD_BIN_TMP='{}'\nFSW_SCRATCH='{}'\nAS_ROOT=\"{as_root}\"\n{}\n{extra}",
+        odd_dir_prelude(odd),
+        old.dst,
+        old.tmp,
+        old.dir,
+        old_removed_global(),
+    );
+    let spec = Harness {
+        defs_from: defs,
+        functions: OLD_LOCATION_FUNCTIONS,
+        from: COMMON,
+        extra: &[],
+        prelude: &prelude,
+    };
+    run_functions(
+        &spec,
+        "remove_old_location 2>&1\necho \"returned old_removed=${old_removed}\"",
+    )
+}
+
+/// What `remove_old_location` prints for one removed file.
+fn removed_output(path: &str, as_root: &str) -> String {
+    let sudo = if as_root.is_empty() {
+        String::new()
+    } else {
+        format!("sudo fake_rm -f {path}\n")
+    };
+    format!("\n==> removing the old copy {path}\n{sudo}rm -f {path}\n")
+}
+
+#[test]
+fn remove_old_location_removes_only_plain_files_under_root_only_folders() {
+    for defs in [INSTALL, UNINSTALL] {
+        for as_root in ["", "fake_sudo"] {
+            // Both there, plain files, every folder above root-only: each
+            // is announced, then removed.
+            let old = old_location("old-plain");
+            std::fs::write(&old.dst, "old").unwrap();
+            std::fs::write(&old.tmp, "old").unwrap();
+            let run = run_remove_old_location(defs, &old, as_root, None, "");
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.out,
+                format!(
+                    "{}{}returned old_removed=1\n",
+                    removed_output(&old.dst, as_root),
+                    removed_output(&old.tmp, as_root)
+                ),
+                "{run:?}"
+            );
+            assert!(!std::path::Path::new(&old.dst).exists());
+            assert!(!std::path::Path::new(&old.tmp).exists());
+            // The folder itself stays.
+            assert!(std::path::Path::new(&old.dir).is_dir());
+
+            // Neither there: no calls and no output.
+            let run = run_remove_old_location(defs, &old, as_root, None, "");
+            assert_eq!(
+                (run.code, run.out.as_str(), run.err.as_str()),
+                (Some(0), "returned old_removed=0\n", ""),
+                "{run:?}"
+            );
+            let _ = std::fs::remove_dir_all(&old.dir);
+        }
+    }
+}
+
+#[test]
+fn remove_old_location_leaves_unsafe_old_copy() {
+    let not_plain = |path: &str| {
+        format!(
+            "\n==> left {path} in place: it is not a plain file; it is not running, so delete it yourself if you want it gone\n"
+        )
+    };
+    let unsafe_folder = |path: &str| {
+        format!(
+            "\n==> left {path} in place: a folder above it can be changed by users other than root; it is not running, so delete it yourself if you want it gone\n"
+        )
+    };
+    for defs in [INSTALL, UNINSTALL] {
+        for as_root in ["", "fake_sudo"] {
+            // A folder above it that others can change: owned by a user,
+            // group-writable, or with an ACL entry that allows others in.
+            let acl = Some(" 0: user:someone allow add_file,delete_child");
+            for (stat, acl) in [
+                (Some("501 755 Directory"), None),
+                (Some("0 775 Directory"), None),
+                (Some("0 755 Directory"), acl),
+            ] {
+                let old = old_location("old-folder");
+                std::fs::write(&old.dst, "old").unwrap();
+                let odd = OddDir {
+                    path: &old.dir,
+                    stat,
+                    acl,
+                };
+                let run = run_remove_old_location(defs, &old, as_root, Some(&odd), "");
+                assert_eq!(run.code, Some(0), "{run:?}");
+                assert_eq!(
+                    run.out,
+                    format!("{}returned old_removed=0\n", unsafe_folder(&old.dst)),
+                    "{run:?}"
+                );
+                assert!(std::path::Path::new(&old.dst).is_file(), "kept");
+                let _ = std::fs::remove_dir_all(&old.dir);
+            }
+
+            // A symlink (even one to a plain file) and a directory: left
+            // without looking further.
+            let old = old_location("old-odd");
+            std::fs::write(format!("{}/target", old.dir), "x").unwrap();
+            std::os::unix::fs::symlink(format!("{}/target", old.dir), &old.dst).unwrap();
+            std::fs::create_dir(&old.tmp).unwrap();
+            let run = run_remove_old_location(defs, &old, as_root, None, "");
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.out,
+                format!(
+                    "{}{}returned old_removed=0\n",
+                    not_plain(&old.dst),
+                    not_plain(&old.tmp)
+                ),
+                "{run:?}"
+            );
+            assert!(std::fs::symlink_metadata(&old.dst).is_ok(), "link kept");
+            assert!(std::path::Path::new(&old.tmp).is_dir(), "folder kept");
+            let _ = std::fs::remove_dir_all(&old.dir);
+
+            // A file that rm did not remove: said so, not counted.
+            let old = old_location("old-stuck");
+            std::fs::write(&old.dst, "old").unwrap();
+            let leave = format!("RM_LEAVE='{}'\n", old.dst);
+            let run = run_remove_old_location(defs, &old, as_root, None, &leave);
+            assert_eq!(run.code, Some(0), "{run:?}");
+            assert_eq!(
+                run.out,
+                format!(
+                    "{}\n==> could not remove {}; it is not running, so delete it yourself if you want it gone\nreturned old_removed=0\n",
+                    removed_output(&old.dst, as_root),
+                    old.dst
+                ),
+                "{run:?}"
+            );
+            let _ = std::fs::remove_dir_all(&old.dir);
+        }
+    }
+}
+
+#[test]
+fn remove_old_location_sets_old_removed() {
+    // Removed: 1. Only the temp there: still 1 (something was removed).
+    let old = old_location("old-flag");
+    std::fs::write(&old.tmp, "old").unwrap();
+    let run = run_remove_old_location(UNINSTALL, &old, "", None, "");
+    assert!(run.out.ends_with("returned old_removed=1\n"), "{run:?}");
+    // Absent: stays 0.
+    let run = run_remove_old_location(UNINSTALL, &old, "", None, "");
+    assert!(run.out.ends_with("returned old_removed=0\n"), "{run:?}");
+    // Unsafe: stays 0.
+    std::fs::write(&old.dst, "old").unwrap();
+    let odd = OddDir {
+        path: &old.dir,
+        stat: Some("501 755 Directory"),
+        acl: None,
+    };
+    let run = run_remove_old_location(UNINSTALL, &old, "", Some(&odd), "");
+    assert!(run.out.ends_with("returned old_removed=0\n"), "{run:?}");
+    let _ = std::fs::remove_dir_all(&old.dir);
+
+    // Statically: set only by remove_old_location, and only right after
+    // the file was seen to be gone.
+    let common = read(COMMON);
+    let body = function_body(&common, "remove_old_location");
+    assert_eq!(lines_with(&common, "old_removed=1").len(), 1);
+    assert!(body.contains("old_removed=1"));
+    assert!(body.contains("return 0"), "it always returns 0");
+}
+
+#[test]
+fn stale_temps_are_cleared_in_both_locations() {
+    // The old temp name goes through remove_old_location ...
+    let old = old_location("old-temp");
+    std::fs::write(&old.tmp, "half-copied").unwrap();
+    let run = run_remove_old_location(INSTALL, &old, "fake_sudo", None, "");
+    assert_eq!(run.code, Some(0), "{run:?}");
+    assert!(
+        run.out.contains(&removed_output(&old.tmp, "fake_sudo")),
+        "{run:?}"
+    );
+    assert!(!std::path::Path::new(&old.tmp).exists());
+    let _ = std::fs::remove_dir_all(&old.dir);
+    // ... and the new one is cleared by the installer before it copies.
+    let install = read(INSTALL);
+    let clear = only_line(
+        &install,
+        "/usr/bin/sudo /bin/rm -f \"${BIN_TMP}\" \"${PLIST_TMP}\"",
+    );
+    let copy = only_line(&install, "\"${BUILT}\" \"${BIN_TMP}\"");
+    assert!(clear < copy);
+}
+
+#[test]
+fn remove_old_location_checks_in_order_and_never_dies() {
+    let common = read(COMMON);
+    let body = function_body(&common, "remove_old_location");
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let at = |needle: &str| {
+        lines
+            .iter()
+            .position(|l| *l == needle)
+            .unwrap_or_else(|| panic!("`{needle}` in:\n{body}"))
+    };
+    let each = at("for path in \"${OLD_BIN_DST}\" \"${OLD_BIN_TMP}\"; do");
+    let absent = at("if ! path_exists \"${path}\"; then");
+    let odd = at("if [ -L \"${path}\" ] || [ ! -f \"${path}\" ]; then");
+    let parents = at("if ( require_root_only_parents \"${path}\" ) >/dev/null 2>&1; then");
+    let said = at("step \"removing the old copy ${path}\"");
+    let rm = at("${AS_ROOT:+\"$AS_ROOT\"} /bin/rm -f \"${path}\" || true");
+    assert!(each < absent && absent < odd && odd < parents);
+    assert_eq!((said, rm), (parents + 1, parents + 2));
+    // The folder check runs in a subshell: its refusal ends only that.
+    // No other line can stop the script.
+    for line in &lines {
+        let code = code_of(line);
+        assert!(!code.contains("die"), "{line}");
+        assert!(!code.contains("exit"), "{line}");
+    }
+    assert_eq!(code_lines_with(&body, "/bin/rm").len(), 1);
+    // The comment above it says why the subshell is safe in an if.
+    let lines: Vec<&str> = common.lines().collect();
+    let opening = only_line(&common, "remove_old_location() {");
+    let comment = lines[..opening - 1]
+        .iter()
+        .rev()
+        .take_while(|l| l.starts_with('#'))
+        .copied()
+        .collect::<Vec<_>>();
+    assert!(
+        comment.iter().any(|l| l.contains("every failure in")),
+        "{comment:?}"
+    );
+    assert!(
+        comment.iter().any(|l| l.contains("explicit die or exit")),
+        "{comment:?}"
+    );
+}
+
+#[test]
+fn install_removes_old_location_after_start() {
+    let install = read(INSTALL);
+    let lines: Vec<&str> = install.lines().collect();
+    let calls = call_lines(&install, "remove_old_location");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(lines[calls[0] - 1], "remove_old_location", "unconditional");
+    let start = only_line(&install, "start_job_and_wait_for_start_line");
+    let check = only_line(&install, "if /usr/bin/sudo \"${BIN_DST}\" --check; then");
+    assert!(start < calls[0] && calls[0] < check);
+}
+
+#[test]
+fn uninstall_never_plans_the_old_location() {
+    for file in [UNINSTALL, "pkg/uninstall-helper.sh"] {
+        if file != UNINSTALL && !repo_path(file).exists() {
+            continue; // the helper comes with Task A4
+        }
+        let text = read(file);
+        for line in text.lines() {
+            if line.contains("plan_removal") || line.contains("for path in") {
+                for old in ["OLD_BIN_DST", "OLD_BIN_TMP"] {
+                    assert!(!line.contains(old), "{file}: {line}");
+                }
+            }
+        }
+    }
+    // The four new-location files, and only those.
+    let uninstall = read(UNINSTALL);
+    only_line(&uninstall, &format!("plan_removal {UNINSTALL_FILES}"));
+    only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    assert!(!uninstall.contains("OLD_BIN"));
+}
+
+#[test]
+fn uninstall_sh_calls_remove_old_location_after_stop_job() {
+    let uninstall = read(UNINSTALL);
+    let lines: Vec<&str> = uninstall.lines().collect();
+    let calls = call_lines(&uninstall, "remove_old_location");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let call = calls[0];
+    assert_eq!(lines[call - 1], "remove_old_location", "unconditional");
+    let stop = only_line(&uninstall, "stop_job \"");
+    let list = only_line(&uninstall, &format!("for path in {UNINSTALL_FILES}; do"));
+    let done = list
+        + lines[list..]
+            .iter()
+            .position(|l| *l == "done")
+            .expect("end of the removal loop");
+    assert!(stop < call && done < call);
+    assert_eq!(
+        lines[call],
+        "if [ \"${old_removed}\" -eq 1 ]; then removed=1; fi"
+    );
+    // Before the summary that reads removed.
+    assert!(call < only_line(&uninstall, "if [ \"${removed}\" -eq 1 ]; then"));
+}
+
+#[test]
+fn scripts_mention_no_old_install_path() {
+    for file in [INSTALL, UNINSTALL] {
+        for (i, line) in read(file).lines().enumerate() {
+            assert!(
+                !line.contains("/usr/local/libexec"),
+                "{file}:{}: {line}",
+                i + 1
+            );
+        }
+    }
+    let common = read(COMMON);
+    let mentions: Vec<&str> = common
+        .lines()
+        .filter(|l| l.contains("/usr/local/libexec"))
+        .collect();
+    assert_eq!(
+        mentions,
+        [
+            format!("readonly OLD_BIN_DST=\"{OLD_BINARY_PATH}\""),
+            format!("readonly OLD_BIN_TMP=\"{OLD_BINARY_TMP}\""),
+        ]
+    );
+}
+
+#[test]
+fn start_job_starts_and_waits_for_the_start_line() {
+    let run = |defs: &str, as_root: &str, bootstrap: u8, start: u8| {
+        let prelude = format!(
+            "readonly PLIST_DST=\"/nonexistent/test.plist\"\n\
+             readonly LOG_FILE=\"/nonexistent/test.log\"\n\
+             readonly START_WAIT_SECONDS=3\n\
+             AS_ROOT=\"{as_root}\"\n\
+             BOOTSTRAP_STATUS={bootstrap}\n\
+             START_STATUS={start}\n\
+             LOG_LINES=7\n"
+        );
+        let spec = Harness {
+            defs_from: defs,
+            functions: &["start_job_and_wait_for_start_line"],
+            from: COMMON,
+            extra: &[],
+            prelude: &prelude,
+        };
+        run_functions(
+            &spec,
+            "saw_start=9\n\
+             if start_job_and_wait_for_start_line >/dev/null; then r=0; else r=\"$?\"; fi\n\
+             printf '%s' \"${launchctl_log}\"\n\
+             echo \"returned ${r} saw_start=${saw_start} sleeps=${sleeps}\"",
+        )
+    };
+    let bootstrap = "launchctl bootstrap system /nonexistent/test.plist\n";
+    for defs in [INSTALL, UNINSTALL] {
+        for as_root in ["", "fake_sudo"] {
+            // bootstrap fails: returns 1, before any waiting.
+            let r = run(defs, as_root, 5, 0);
+            assert_eq!(r.code, Some(0), "{r:?}");
+            assert_eq!(
+                r.out,
+                format!("{bootstrap}returned 1 saw_start=9 sleeps=0\n"),
+                "{r:?}"
+            );
+            // The start line is there: found at once.
+            let r = run(defs, as_root, 0, 0);
+            assert_eq!(
+                r.out,
+                format!("{bootstrap}returned 0 saw_start=1 sleeps=0\n"),
+                "{r:?}"
+            );
+            // It never appears: 0 after START_WAIT_SECONDS one-second tries.
+            let r = run(defs, as_root, 0, 1);
+            assert_eq!(
+                r.out,
+                format!("{bootstrap}returned 0 saw_start=0 sleeps=3\n"),
+                "{r:?}"
+            );
+            if as_root == "fake_sudo" {
+                assert!(
+                    r.err
+                        .contains("sudo fake_launchctl bootstrap system /nonexistent/test.plist\n"),
+                    "{r:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn readme_covers_the_required_items() {
     let readme = read(README);
     for needle in [
@@ -1832,7 +2370,6 @@ fn readme_covers_the_required_items() {
         "Terminal",
         "not through an AI agent",
         // --check and when to run it.
-        "sudo /usr/local/libexec/fseventsd-watchdog --check",
         "after a macOS update",
         "feels slow",
         // Background Items notice.
@@ -1856,10 +2393,28 @@ fn readme_covers_the_required_items() {
         PRODUCTION.lock_dir,
         // The lock folder is new at every boot.
         "recreates it at every boot",
+        // The binary's folder, created if missing.
+        "/Library/PrivilegedHelperTools",
+        "mode 1755",
     ] {
         assert!(readme.contains(needle), "README must mention `{needle}`");
     }
     assert!(readme.contains(&plist_path()));
+    assert!(readme.contains(&format!("sudo {BINARY_PATH} --check")));
+    // The old location is gone from the instructions; only the line
+    // saying that an upgrade removes the old copy names it.
+    for gone in [
+        "/usr/local/libexec/fseventsd-watchdog --check",
+        "If `/usr/local`",
+    ] {
+        assert!(!readme.contains(gone), "README still has `{gone}`");
+    }
+    let old_mentions: Vec<&str> = readme
+        .lines()
+        .filter(|line| line.contains("/usr/local"))
+        .collect();
+    assert_eq!(old_mentions.len(), 1, "{old_mentions:?}");
+    assert!(old_mentions[0].contains("removes"), "{old_mentions:?}");
 }
 
 // ---- Is the job loaded? Three answers, not two ------------------------

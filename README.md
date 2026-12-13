@@ -88,15 +88,18 @@ version.
 
 | File | What it is |
 |---|---|
-| `/usr/local/libexec/fseventsd-watchdog` | The program. |
+| `/Library/PrivilegedHelperTools/fseventsd-watchdog` | The program. |
 | `/Library/LaunchDaemons/local.fseventsd-watchdog.plist` | The launchd job. launchd is the part of macOS that starts background programs; this file tells it to start the watchdog at boot and to restart it if it stops. |
 | `/var/log/fseventsd-watchdog.log` | The log file. It is created when the watchdog first runs. |
 | `/var/run/fseventsd-watchdog/` | A small folder that only root can open. It holds one empty file, `lock`, that makes sure only one copy of the watchdog runs. The installer does not create it: the watchdog creates it each time it starts. macOS empties `/var/run` whenever the Mac starts up, so the watchdog recreates it at every boot. |
 
-If `/usr/local` or `/usr/local/libexec` does not exist yet, the
-installer creates it, owned by root. The installer refuses to install if
+If `/Library/PrivilegedHelperTools` does not exist yet, the installer
+creates it (root:wheel, mode 1755). The installer refuses to install if
 anyone but root can change one of the folders above (or a folder above
 them).
+
+On upgrade, the installer removes an old copy in `/usr/local/libexec`,
+where earlier versions installed the program.
 
 ### The "Background Items Added" notice
 
@@ -121,7 +124,7 @@ as root.
 ## Check that it is working
 
 ```sh
-sudo /usr/local/libexec/fseventsd-watchdog --check
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check
 ```
 
 This only reads; it never restarts anything. It prints one line per
@@ -153,7 +156,7 @@ It needs `sudo`: without it, the footprint check fails with the hint
 `run with sudo`. For more detail under each check, add `--verbose`:
 
 ```sh
-sudo /usr/local/libexec/fseventsd-watchdog --check --verbose
+sudo /Library/PrivilegedHelperTools/fseventsd-watchdog --check --verbose
 ```
 
 ## Reading the log
@@ -212,7 +215,7 @@ watchdog waits at least 15 minutes between restarts.
 
 You do not need to. The installed copy runs all the time.
 
-If you run `sudo /usr/local/libexec/fseventsd-watchdog` with no
+If you run `sudo /Library/PrivilegedHelperTools/fseventsd-watchdog` with no
 arguments while the installed watchdog is running, it logs an error with
 the hint "the installed watchdog is already running; use --check to
 inspect it" and exits. Only one copy may run, so that two copies cannot

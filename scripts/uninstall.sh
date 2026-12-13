@@ -2,23 +2,29 @@
 #
 # Removes fseventsd-watchdog.
 #
-# Run it yourself, from Terminal, inside this repository:
+# Run it yourself, from Terminal. It finds the repository from its own
+# location, so run this copy, the one in the repository's scripts
+# folder (not a copy or a link to it elsewhere):
 #
 #     ./scripts/uninstall.sh
 #
 # It stops the launchd job and removes the program and the launchd
-# plist. It keeps the log file and tells you where it is. It also leaves
-# the watchdog's lock folder in /var/run alone (see the end of this
-# script for why). Safe to run again: anything already gone is skipped.
+# plist. It also removes a copy that an earlier version installed in the
+# old location, if that is safe (see remove_old_location in
+# pkg/lib/common.sh). It keeps the log file and tells you where it is.
+# It also leaves the watchdog's lock folder in /var/run alone (see the
+# end of this script for why). Safe to run again: anything already gone
+# is skipped.
 #
 # Before it stops or removes anything, it checks that only root can
 # change the folders the files are in, as the installer does. Root
 # deletes by path; in a folder that someone else can change, that path
 # could have been pointed at another file.
 #
-# The steps that need root (checking folders, stopping the job) are in
-# pkg/lib/common.sh, shared with the installer; this script loads it
-# from the repository.
+# The shared steps are in pkg/lib/common.sh: checking folders (which
+# needs no root), and stopping the job and removing the old copy (which
+# do). They are shared with the installer; this script loads that file
+# from the repository it is in, found from the script's own location.
 
 set -euo pipefail
 unset CDPATH
@@ -64,6 +70,17 @@ esac
 cd -P "${script_dir}/.."
 readonly REPO_DIR="${PWD}"
 
+# Refuse unless the file running is this repository's own
+# scripts/uninstall.sh, with common.sh beside it: a copy of this script
+# (or a link to it) elsewhere would load whatever common.sh sits above
+# that copy. BASH_SOURCE may be relative to the folder the user ran this
+# from; cd above set OLDPWD to that folder.
+case "${BASH_SOURCE[0]}" in
+  /*) running_script="${BASH_SOURCE[0]}" ;;
+  *) running_script="${OLDPWD}/${BASH_SOURCE[0]}" ;;
+esac
+[ "${REPO_DIR}/scripts/uninstall.sh" -ef "${running_script}" ] && [ -f "${REPO_DIR}/pkg/lib/common.sh" ] || die "run this from the fseventsd-watchdog repository (scripts/uninstall.sh)"
+
 # The constants and the steps that need root.
 # shellcheck source=pkg/lib/common.sh
 source "${REPO_DIR}/pkg/lib/common.sh"
@@ -95,6 +112,12 @@ for path in "${BIN_DST}" "${PLIST_DST}" "${BIN_TMP}" "${PLIST_TMP}"; do
     removed=1
   fi
 done
+
+# The old location is never in the plan above: a folder there that
+# others can change must not stop the uninstall. remove_old_location
+# checks it on its own, and leaves an old copy it cannot safely remove.
+remove_old_location
+if [ "${old_removed}" -eq 1 ]; then removed=1; fi
 
 step "Summary"
 if [ "${removed}" -eq 1 ]; then

@@ -11,26 +11,26 @@
 # build it makes sudo forget any password it still remembers, so that
 # nothing in the build can use it.)
 #
-#     /usr/local/libexec/fseventsd-watchdog                    (the program)
+#     /Library/PrivilegedHelperTools/fseventsd-watchdog        (the program)
 #     /Library/LaunchDaemons/local.fseventsd-watchdog.plist    (the launchd job)
 #
 # Safe to run again: it stops the installed copy, replaces it and starts
-# the new one. To remove everything, run ./scripts/uninstall.sh.
+# the new one. Once the new one is started, it removes a copy that an
+# earlier version installed in the old location, if that is safe (see
+# remove_old_location in pkg/lib/common.sh). To remove everything, run
+# ./scripts/uninstall.sh.
 #
 # Every system tool is called by its absolute path, so nothing in your
 # PATH can stand in for it. The one exception is cargo, which lives in
 # your home directory and only ever runs as you.
 #
-# The steps that need root (checking folders, stopping and starting the
-# job) are in pkg/lib/common.sh, shared with the uninstaller and the
-# installer package; this script loads it from the repository.
+# The shared steps are in pkg/lib/common.sh: checking folders (which
+# needs no root), and stopping and starting the job and removing the old
+# copy (which do). They are shared with the uninstaller and the
+# installer package; this script loads that file from the repository.
 
 set -euo pipefail
 unset CDPATH
-
-# The folder above BIN_DIR (see pkg/lib/common.sh). A Mac on which
-# nothing was ever installed there may not have it yet.
-readonly USR_LOCAL="/usr/local"
 
 # How require_root_only_dir ends each of its refusals.
 readonly REFUSAL="refusing to install"
@@ -143,19 +143,16 @@ require_plain_file "${BUILT}"
 "${BUILT}" --version
 /usr/bin/plutil -lint "${PLIST_SRC}"
 
-# /usr/local and the folder for the program inside it may not exist
-# yet. Each is checked here if it is there (a symlink counts as there,
-# and is refused); if it is missing, root creates it further down and
-# it is checked then. A missing folder cannot have been put there by
-# someone else in the meantime: the folder above it has just been shown
-# to be changeable by root only.
+# The folder for the program may not exist yet. It is checked here if
+# it is there (a symlink counts as there, and is refused); if it is
+# missing, root creates it further down and it is checked then. A
+# missing folder cannot have been put there by someone else in the
+# meantime: the folder above it (/Library) has just been shown to be
+# changeable by root only.
 step "Checking that only root can change the install directories"
-for dir in "/" "/usr" "/Library" "${PLIST_DIR}"; do
+for dir in "/" "/Library" "${PLIST_DIR}"; do
   require_root_only_dir "${dir}"
 done
-if [ -e "${USR_LOCAL}" ] || [ -L "${USR_LOCAL}" ]; then
-  require_root_only_dir "${USR_LOCAL}"
-fi
 if [ -e "${BIN_DIR}" ] || [ -L "${BIN_DIR}" ]; then
   require_root_only_dir "${BIN_DIR}"
 fi
@@ -168,15 +165,11 @@ printf 'ok\n'
 step "Asking for your password (sudo), to install as root"
 /usr/bin/sudo -v || die "sudo did not accept the password; nothing was changed"
 
-if [ ! -e "${USR_LOCAL}" ]; then
-  step "Creating ${USR_LOCAL} (root:wheel, mode 0755)"
-  /usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 "${USR_LOCAL}"
-fi
-require_root_only_dir "${USR_LOCAL}"
-
+# macOS's own mode for this folder is 1755 (the sticky bit: only a
+# file's owner can remove it). The check reads it as 755.
 if [ ! -e "${BIN_DIR}" ]; then
-  step "Creating ${BIN_DIR} (root:wheel, mode 0755)"
-  /usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 0755 "${BIN_DIR}"
+  step "Creating ${BIN_DIR} (root:wheel, mode 1755)"
+  /usr/bin/sudo /usr/bin/install -d -o root -g wheel -m 1755 "${BIN_DIR}"
 fi
 require_root_only_dir "${BIN_DIR}"
 
@@ -217,6 +210,11 @@ if [ "${saw_start}" -eq 1 ]; then
 else
   printf 'no start line appeared within %s s\n' "${START_WAIT_SECONDS}"
 fi
+
+# The new job runs the program from BIN_DIR. A copy an earlier version
+# installed in the old location is not running; remove it if that is
+# safe, or say why it was left.
+remove_old_location
 
 step "Running the health check (sudo ${BIN_DST} --check)"
 if /usr/bin/sudo "${BIN_DST}" --check; then

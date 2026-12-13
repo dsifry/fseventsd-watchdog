@@ -26,15 +26,21 @@
 {
 # These must match src/config.rs and the plist; tests/scripts.rs checks.
 readonly LABEL="local.fseventsd-watchdog"
-readonly BIN_DIR="/usr/local/libexec"
-readonly BIN_DST="/usr/local/libexec/fseventsd-watchdog"
-readonly BIN_TMP="/usr/local/libexec/.fseventsd-watchdog.new"
+readonly BIN_DIR="/Library/PrivilegedHelperTools"
+readonly BIN_DST="/Library/PrivilegedHelperTools/fseventsd-watchdog"
+readonly BIN_TMP="/Library/PrivilegedHelperTools/.fseventsd-watchdog.new"
 readonly PLIST_DIR="/Library/LaunchDaemons"
 readonly PLIST_DST="/Library/LaunchDaemons/local.fseventsd-watchdog.plist"
 readonly PLIST_TMP="/Library/LaunchDaemons/.local.fseventsd-watchdog.new"
 readonly LOG_FILE="/var/log/fseventsd-watchdog.log"
 # The watchdog's lock folder. Only named to say that it is kept.
 readonly LOCK_DIR="/var/run/fseventsd-watchdog"
+
+# Where earlier versions installed the program, and the temporary
+# name an interrupted install there could have left. Only
+# remove_old_location looks at them.
+readonly OLD_BIN_DST="/usr/local/libexec/fseventsd-watchdog"
+readonly OLD_BIN_TMP="/usr/local/libexec/.fseventsd-watchdog.new"
 
 # How long to wait for the old job to go away. launchd gives it 60 s
 # (ExitTimeOut in the plist) before killing it.
@@ -62,6 +68,8 @@ stopped=0
 # Set to 1 by start_job_and_wait_for_start_line once the new job wrote
 # its start line.
 saw_start=0
+# Set to 1 by remove_old_location once it has removed an old copy.
+old_removed=0
 }
 
 # Asks launchd about the watchdog job. Needs no root. Only status 0
@@ -225,13 +233,14 @@ planned() {
 #
 # It stops the job by its plist path only if plan_removal checked the
 # folders above the plist (root would otherwise follow a path someone
-# else may have pointed elsewhere); otherwise, or if that left the job
-# loaded, by its label.
+# else may have pointed elsewhere) and the plist is not a symlink (which
+# root would follow too); otherwise, or if that left the job loaded, by
+# its label.
 # shellcheck disable=SC2329  # not every including script calls it
 stop_job() {
   if job_loaded_or_die "${1}"; then
     step "Stopping the watchdog (launchctl bootout, by plist path)"
-    if planned "${PLIST_DST}"; then
+    if planned "${PLIST_DST}" && [ ! -L "${PLIST_DST}" ]; then
       ${AS_ROOT:+"$AS_ROOT"} /bin/launchctl bootout system "${PLIST_DST}" || true
     fi
     if job_loaded_or_die "${2}"; then
@@ -276,6 +285,47 @@ start_job_and_wait_for_start_line() {
     fi
     tries="$((tries - 1))"
     /bin/sleep 1
+  done
+  return 0
+}
+
+# Removes what earlier versions left in the old location: the
+# program (OLD_BIN_DST) and the temporary name of an interrupted install
+# (OLD_BIN_TMP). Neither is running: the job starts the program from
+# BIN_DST. Each is removed only if it is an ordinary file (not a
+# symlink) and every folder above it can be changed by root only;
+# otherwise it is left where it is, with a message saying why, and the
+# caller goes on. It never removes a folder and always returns 0. Sets
+# old_removed to 1 if it removed anything.
+#
+# The folder check runs in a subshell, so that its refusal (a die) ends
+# only the subshell, and its messages are not shown. That subshell runs
+# in an if, where set -e is off; that is safe because every failure in
+# the check path is an explicit die or exit, never a command that only
+# fails.
+# shellcheck disable=SC2329  # not every including script calls it
+remove_old_location() {
+  local path
+  for path in "${OLD_BIN_DST}" "${OLD_BIN_TMP}"; do
+    if ! path_exists "${path}"; then
+      continue
+    fi
+    if [ -L "${path}" ] || [ ! -f "${path}" ]; then
+      step "left ${path} in place: it is not a plain file; it is not running, so delete it yourself if you want it gone"
+      continue
+    fi
+    if ( require_root_only_parents "${path}" ) >/dev/null 2>&1; then
+      step "removing the old copy ${path}"
+      ${AS_ROOT:+"$AS_ROOT"} /bin/rm -f "${path}" || true
+      if ! path_exists "${path}"; then
+        # shellcheck disable=SC2034
+        old_removed=1
+      else
+        step "could not remove ${path}; it is not running, so delete it yourself if you want it gone"
+      fi
+    else
+      step "left ${path} in place: a folder above it can be changed by users other than root; it is not running, so delete it yourself if you want it gone"
+    fi
   done
   return 0
 }
