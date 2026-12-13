@@ -12,6 +12,31 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+/// System tools the scripts may only call by absolute path.
+pub const SYSTEM_TOOLS: &[&str] = &[
+    "sudo",
+    "launchctl",
+    "install",
+    "mv",
+    "rm",
+    "cp",
+    "chown",
+    "chmod",
+    "mkdir",
+    "rmdir",
+    "stat",
+    "ls",
+    "sleep",
+    "awk",
+    "grep",
+    "tail",
+    "cat",
+    "dirname",
+    "plutil",
+    "test",
+    "fseventsd-watchdog",
+];
+
 pub fn repo_path(relative: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
@@ -87,6 +112,33 @@ pub fn code_of(line: &str) -> String {
         }
     }
     code
+}
+
+/// The function names a file defines, with the 1-based line of each
+/// `name() {`, in order.
+pub fn defined_functions(script: &str) -> Vec<(usize, String)> {
+    script
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let name = line.strip_suffix("() {")?;
+            let plain = !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            plain.then(|| (i + 1, name.to_owned()))
+        })
+        .collect()
+}
+
+/// True if a code line of `body` calls `name` (a whole word outside
+/// quotes).
+pub fn calls(body: &str, name: &str) -> bool {
+    body.lines().any(|line| {
+        code_of(line)
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|word| word == name)
+    })
 }
 
 /// The 1-based numbers of the lines whose code (see `code_of`) contains
@@ -296,6 +348,7 @@ const GLOBALS: &[&str] = &[
     "planned_files=\":\"",
     "stopped=0",
     "saw_start=0",
+    "old_removed=0",
 ];
 
 /// The fakes. Each one only accepts the calls the copied functions make
@@ -392,8 +445,20 @@ fake_awk() {
   esac
 }
 fake_pkgutil() {
-  printf 'pkgutil %s\n' "$*" >&2
-  return "${PKGUTIL_STATUS}"
+  printf 'pkgutil %s\n' "$*" >&3
+  if [ "$#" -ne 2 ] || [ "${2}" != "${PKG_ID}" ]; then
+    exit 97
+  fi
+  case "${1}" in
+    --pkg-info) return "${PKGINFO_STATUS}" ;;
+    --forget)
+      if [ -n "${FORGET_OUTPUT}" ]; then
+        printf '%s\n' "${FORGET_OUTPUT}"
+      fi
+      return "${FORGET_STATUS}"
+      ;;
+  esac
+  exit 97
 }
 fake_env() {
   printf 'env %s\n' "$*" >&2
@@ -418,7 +483,12 @@ fake_env() {
 /// 97. `fake_sudo` records and runs its arguments (`AS_ROOT=fake_sudo`
 /// for the source-script form). `fake_awk` prints `LOG_LINES` for the
 /// line count and returns `START_STATUS` for the start-line search.
-/// `fake_pkgutil` and `fake_env` record and return `PKGUTIL_STATUS` and
+/// `fake_pkgutil` accepts only `--pkg-info`/`--forget` of `PKG_ID`: it
+/// returns `PKGINFO_STATUS` (default 1: no receipt) for `--pkg-info`,
+/// and prints `FORGET_OUTPUT` (if set) and returns `FORGET_STATUS` for
+/// `--forget`. It records each call as `pkgutil <args>` on fd 3, the
+/// harness's stderr, so the record survives the callers' redirections
+/// and stays out of captured output. `fake_env` records and returns
 /// `CHECK_STATUS`.
 ///
 /// Panics instead of running if a copied line would run anything but
@@ -436,11 +506,23 @@ pub fn run_functions(spec: &Harness<'_>, tail: &str) -> ShellRun {
     let no_such_job = only_line(&from, "readonly LAUNCHCTL_NO_SUCH_JOB=");
     copied += from.lines().nth(no_such_job - 1).unwrap();
     copied += "\n";
-    for name in ["REFUSAL", "AGAIN"] {
-        let line = only_line(&defs, &format!("readonly {name}="));
-        copied += defs.lines().nth(line - 1).unwrap();
-        copied += "\n";
-    }
+    let line = only_line(&defs, "readonly REFUSAL=");
+    copied += defs.lines().nth(line - 1).unwrap();
+    copied += "\n";
+    // AGAIN is readonly except in the uninstall helper, where choose_mode
+    // changes it; either way there is one top-level line.
+    let again: Vec<&str> = defs
+        .lines()
+        .filter(|line| line.starts_with("readonly AGAIN=") || line.starts_with("AGAIN="))
+        .collect();
+    assert_eq!(
+        again.len(),
+        1,
+        "{}: one top-level AGAIN line",
+        spec.defs_from
+    );
+    copied += again[0];
+    copied += "\n";
     for name in ["die", "step", "fail_closed"] {
         copied += &function_text(&defs, name);
     }
@@ -455,6 +537,7 @@ pub fn run_functions(spec: &Harness<'_>, tail: &str) -> ShellRun {
 
     let program = format!(
         r#"set -euo pipefail
+exec 3>&2
 statuses=(113)
 calls=0
 sleeps=0
@@ -468,7 +551,10 @@ FSW_SCRATCH=""
 RM_LEAVE=""
 LOG_LINES=0
 START_STATUS=0
-PKGUTIL_STATUS=0
+PKG_ID="test.pkg.id"
+PKGINFO_STATUS=1
+FORGET_STATUS=0
+FORGET_OUTPUT=""
 CHECK_STATUS=0
 {prelude}
 {FAKES}

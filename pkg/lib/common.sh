@@ -33,6 +33,13 @@ readonly PLIST_DIR="/Library/LaunchDaemons"
 readonly PLIST_DST="/Library/LaunchDaemons/local.fseventsd-watchdog.plist"
 readonly PLIST_TMP="/Library/LaunchDaemons/.local.fseventsd-watchdog.new"
 readonly LOG_FILE="/var/log/fseventsd-watchdog.log"
+# The uninstall helper, installed beside the program, and its
+# temporary name.
+readonly HELPER_DST="/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall"
+readonly HELPER_TMP="/Library/PrivilegedHelperTools/.fseventsd-watchdog-uninstall.new"
+# The installer package's identifier: its receipt is forgotten on
+# uninstall.
+readonly PKG_ID="io.github.dsifry.fseventsd-watchdog"
 # The watchdog's lock folder. Only named to say that it is kept.
 readonly LOCK_DIR="/var/run/fseventsd-watchdog"
 
@@ -327,5 +334,31 @@ remove_old_location() {
       step "left ${path} in place: a folder above it can be changed by users other than root; it is not running, so delete it yourself if you want it gone"
     fi
   done
+  return 0
+}
+
+# Forgets the installer package's receipt, so macOS no longer lists the
+# package as installed. Reading the receipt needs no root, so with no
+# receipt (a source install) it returns at once, silently, and never
+# asks for a password. "No receipt" from --forget itself (the receipt
+# went away in between) is silent too. Any other failure is one line:
+# the program is already gone, so it does not fail the uninstall. It
+# always returns 0.
+# shellcheck disable=SC2329  # not every including script calls it
+forget_receipt() {
+  local out
+  if ! /usr/sbin/pkgutil --pkg-info "${PKG_ID}" >/dev/null 2>&1; then
+    return 0
+  fi
+  step "forgetting the installer receipt ${PKG_ID}"
+  if
+    out="$(${AS_ROOT:+"$AS_ROOT"} /usr/sbin/pkgutil --forget "${PKG_ID}" 2>&1)"
+  then
+    return 0
+  fi
+  case "${out}" in
+    *"No receipt for"*) return 0 ;;
+  esac
+  step "could not forget the installer receipt ${PKG_ID} (${out}); this is harmless, and pkgutil --forget ${PKG_ID} retries it"
   return 0
 }

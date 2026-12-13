@@ -18,9 +18,9 @@ use fseventsd_watchdog::config::PRODUCTION;
 use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use support::{
-    Harness, OddDir, ShellRun, code_lines_with, code_of, constant, function_body, function_text,
-    guard_refuses, harness_code, lines_with, odd_dir_prelude, only_line, read, repo_path,
-    run_functions,
+    Harness, OddDir, SYSTEM_TOOLS, ShellRun, calls, code_lines_with, code_of, constant,
+    defined_functions, function_body, function_text, guard_refuses, harness_code, lines_with,
+    odd_dir_prelude, only_line, read, repo_path, run_functions,
 };
 
 /// Where the installed binary lives (plan, Global Constraints). It is
@@ -67,6 +67,7 @@ const COMMON_FUNCTIONS: &[&str] = &[
     "stop_job",
     "start_job_and_wait_for_start_line",
     "remove_old_location",
+    "forget_receipt",
 ];
 
 /// The constants `common.sh` holds; no including script repeats them.
@@ -85,6 +86,9 @@ const COMMON_CONSTANTS: &[&str] = &[
     "LAUNCHCTL_NO_SUCH_JOB",
     "OLD_BIN_DST",
     "OLD_BIN_TMP",
+    "HELPER_DST",
+    "HELPER_TMP",
+    "PKG_ID",
 ];
 
 /// The uninstaller's check that it runs from its own repository, so the
@@ -107,62 +111,10 @@ const BOOTOUT_BY_PATH: &str =
 const BOOTOUT_BY_LABEL: &str =
     "${AS_ROOT:+\"$AS_ROOT\"} /bin/launchctl bootout \"system/${LABEL}\" || true";
 
-/// System tools the scripts may only call by absolute path.
-const SYSTEM_TOOLS: &[&str] = &[
-    "sudo",
-    "launchctl",
-    "install",
-    "mv",
-    "rm",
-    "cp",
-    "chown",
-    "chmod",
-    "mkdir",
-    "rmdir",
-    "stat",
-    "ls",
-    "sleep",
-    "awk",
-    "grep",
-    "tail",
-    "cat",
-    "dirname",
-    "plutil",
-    "test",
-    "fseventsd-watchdog",
-];
-
 /// The plist path the scripts must use: the launchd directory plus the
 /// production label.
 fn plist_path() -> String {
     format!("{PLIST_DIR}/{}.plist", PRODUCTION.own_label)
-}
-
-/// The function names a file defines, with the 1-based line of each
-/// `name() {`, in order.
-fn defined_functions(script: &str) -> Vec<(usize, String)> {
-    script
-        .lines()
-        .enumerate()
-        .filter_map(|(i, line)| {
-            let name = line.strip_suffix("() {")?;
-            let plain = !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-            plain.then(|| (i + 1, name.to_owned()))
-        })
-        .collect()
-}
-
-/// True if a code line of `body` calls `name` (a whole word outside
-/// quotes).
-fn calls(body: &str, name: &str) -> bool {
-    body.lines().any(|line| {
-        code_of(line)
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|word| word == name)
-    })
 }
 
 /// The 1-based lines outside any function definition that call `name`.
@@ -456,6 +408,20 @@ fn paths_match_production() {
     // The lock folder, as the daemon makes it. The uninstaller only
     // names it (to say that it is kept); see
     // uninstall_never_touches_the_lock.
+    // The uninstall helper and its temp name, beside the program, and
+    // the installer package's id (whose receipt uninstall forgets).
+    assert_eq!(
+        constant(&common, "HELPER_DST"),
+        "/Library/PrivilegedHelperTools/fseventsd-watchdog-uninstall"
+    );
+    assert_eq!(
+        constant(&common, "HELPER_TMP"),
+        "/Library/PrivilegedHelperTools/.fseventsd-watchdog-uninstall.new"
+    );
+    assert_eq!(
+        constant(&common, "PKG_ID"),
+        "io.github.dsifry.fseventsd-watchdog"
+    );
     assert_eq!(constant(&common, "LOCK_DIR"), PRODUCTION.lock_dir);
     assert_eq!(PRODUCTION.lock_dir, "/var/run/fseventsd-watchdog");
     assert_eq!(PRODUCTION.lock_name, "lock");
@@ -1923,19 +1889,6 @@ const OLD_LOCATION_FUNCTIONS: &[&str] = &[
     "remove_old_location",
 ];
 
-/// The `old_removed` global, as common.sh sets it at the top level (the
-/// harness does not copy it by itself).
-fn old_removed_global() -> &'static str {
-    let line = "old_removed=0";
-    let common = read(COMMON);
-    assert_eq!(
-        common.lines().filter(|l| *l == line).count(),
-        1,
-        "{COMMON}: one top-level `{line}` line"
-    );
-    line
-}
-
 /// A scratch folder standing in for /usr/local/libexec: the old binary
 /// and the old temp name in it (neither created yet).
 struct OldLocation {
@@ -1965,12 +1918,11 @@ fn run_remove_old_location(
     extra: &str,
 ) -> ShellRun {
     let prelude = format!(
-        "{}readonly OLD_BIN_DST='{}'\nreadonly OLD_BIN_TMP='{}'\nFSW_SCRATCH='{}'\nAS_ROOT=\"{as_root}\"\n{}\n{extra}",
+        "{}readonly OLD_BIN_DST='{}'\nreadonly OLD_BIN_TMP='{}'\nFSW_SCRATCH='{}'\nAS_ROOT=\"{as_root}\"\n{extra}",
         odd_dir_prelude(odd),
         old.dst,
         old.tmp,
         old.dir,
-        old_removed_global(),
     );
     let spec = Harness {
         defs_from: defs,
@@ -2138,6 +2090,9 @@ fn remove_old_location_sets_old_removed() {
     // the file was seen to be gone.
     let common = read(COMMON);
     let body = function_body(&common, "remove_old_location");
+    // The harness copies the top-level `old_removed=0` with the other
+    // globals; there is exactly one.
+    assert_eq!(common.lines().filter(|l| *l == "old_removed=0").count(), 1);
     assert_eq!(lines_with(&common, "old_removed=1").len(), 1);
     assert!(body.contains("old_removed=1"));
     assert!(body.contains("return 0"), "it always returns 0");
