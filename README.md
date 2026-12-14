@@ -7,13 +7,10 @@ Project page: <https://dsifry.github.io/fseventsd-watchdog/>
 
 ## Install
 
-Download the installer, open it and follow the steps:
-<https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg>
-(macOS 15 or later, Apple silicon and Intel).
-
-**Not yet available: first signed release coming soon.** Until it is
-published, that link does not work; install from the source code
-instead, as described in [Build from source](#build-from-source).
+[Download the installer](https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/fseventsd-watchdog.pkg),
+open it and follow the steps (macOS 15 or later, Apple silicon and
+Intel). To install from the source code instead, see
+[Build from source](#build-from-source).
 
 What you will see when you install the package:
 
@@ -23,6 +20,8 @@ What you will see when you install the package:
    administrator account on this Mac.
 3. Installer says the installation was successful. The watchdog is
    already running.
+4. macOS shows a "Background Items Added" notice naming the developer,
+   David Sifry. That is the watchdog, and the notice is expected.
 
 To check the download before you open it, see
 [Signed and notarized releases](#signed-and-notarized-releases).
@@ -163,7 +162,7 @@ not running either way.
 ## Signed and notarized releases
 
 The installer package on the releases page is signed with an Apple
-Developer ID, Team ID `TEAM-ID-PLACEHOLDER`. The signature shows who
+Developer ID, Team ID `RBNQY286S3`. The signature shows who
 made it and that nobody changed it since. It is also notarized: Apple's
 automated service scanned it for known malware before it was released.
 Notarization is not a review: no one at Apple read the code, and it is
@@ -183,10 +182,10 @@ lines that matter look like this (some lines are left out):
    Status: signed by a developer certificate issued by Apple for distribution
    Notarization: trusted by the Apple notary service
    ...
-    1. Developer ID Installer: DEVELOPER-NAME-PLACEHOLDER (TEAM-ID-PLACEHOLDER)
+    1. Developer ID Installer: David Sifry (RBNQY286S3)
 ```
 
-If the Team ID in brackets is not `TEAM-ID-PLACEHOLDER`, do not open the
+If the Team ID in brackets is not `RBNQY286S3`, do not open the
 file.
 
 Each installer is built and signed by GitHub Actions from the public

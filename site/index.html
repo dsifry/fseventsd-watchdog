@@ -85,7 +85,7 @@
 <h3>Open source</h3>
 <p>All of the code is public: <a href="https://github.com/dsifry/fseventsd-watchdog">read the source code on GitHub</a>. It is written in Rust and uses one outside library.</p>
 <h3>Signed and notarized</h3>
-<p>The installer is signed with an Apple Developer ID, Team ID <code><span class="team-id">TEAM-ID-PLACEHOLDER</span></code>. The signature shows who made it and that nobody changed it since.</p>
+<p>The installer is signed with an Apple Developer ID, Team ID <code><span class="team-id">RBNQY286S3</span></code>. The signature shows who made it and that nobody changed it since.</p>
 <p>It is also notarized: Apple's automated service scanned it for known malware before it was released. Notarization is not a review: no one at Apple read the code, and it is not an endorsement.</p>
 <h3>Check your download</h3>
 <p>Open Terminal (in Finder, choose Go &gt; Utilities, then open Terminal) and run:</p>
@@ -95,8 +95,8 @@
 <pre class="output"><code>   Status: signed by a developer certificate issued by Apple for distribution
    Notarization: trusted by the Apple notary service
    ...
-    1. Developer ID Installer: <span class="developer-name">DEVELOPER-NAME-PLACEHOLDER</span> (<span class="team-id">TEAM-ID-PLACEHOLDER</span>)</code></pre>
-<p>If the Team ID in brackets is not <code><span class="team-id">TEAM-ID-PLACEHOLDER</span></code>, do not open the file.</p>
+    1. Developer ID Installer: <span class="developer-name">David Sifry</span> (<span class="team-id">RBNQY286S3</span>)</code></pre>
+<p>If the Team ID in brackets is not <code><span class="team-id">RBNQY286S3</span></code>, do not open the file.</p>
 <h3>Built in the open</h3>
 <p>Each installer is built and signed by GitHub Actions from the public source; each release run's log lists the SHA-256 of the packages it made. See the <a href="https://github.com/dsifry/fseventsd-watchdog/actions/workflows/release.yml">release workflow runs on GitHub</a>. GitHub deletes these logs after its retention period.</p>
 <p>Each release also has a <code>SHA256SUMS</code> file. It checks that your download arrived intact; it does not show who made it (the signature does that). To use it, download <a href="https://github.com/dsifry/fseventsd-watchdog/releases/latest/download/SHA256SUMS">SHA256SUMS from the latest release</a> into the same folder as the installer, then run:</p>
@@ -119,7 +119,7 @@ shasum -a 256 -c SHA256SUMS --ignore-missing</code></pre>
 <li>Click Continue, then Install. Installer asks for the password of an administrator account on this Mac.</li>
 <li>Installer says the installation was successful. The watchdog is already running.</li>
 </ol>
-<p>macOS then shows a &ldquo;Background Items Added&rdquo; notice naming the developer, <span class="developer-name">DEVELOPER-NAME-PLACEHOLDER</span> (for a person, this is the legal name on the Apple Developer ID). That is the watchdog, and the notice is expected. It may appear again after an upgrade.</p>
+<p>macOS then shows a &ldquo;Background Items Added&rdquo; notice naming the developer, <span class="developer-name">David Sifry</span> (for a person, this is the legal name on the Apple Developer ID). That is the watchdog, and the notice is expected. It may appear again after an upgrade.</p>
 <p>The same item is listed in System Settings &gt; General &gt; Login Items &amp; Extensions. If you turn it off there, the watchdog stops and does not start again. To install again, turn it back on first.</p>
 </section>
 
