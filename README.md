@@ -303,14 +303,21 @@ watchdog stays stopped until you run the installer again.
 Earlier versions installed the program in another folder, and the
 installer removes that old copy when it is safe to. When it is not,
 the installer prints (in Terminal, or in the Installer Log for the
-package) a line like
-`fseventsd-watchdog: left OLD-COPY in place: ...; it is not running, so delete it yourself if you want it gone`,
-with the old copy's path in place of `OLD-COPY`.
+package) a line that says `left OLD-COPY in place` or
+`could not remove OLD-COPY`, with the old copy's path in place of
+`OLD-COPY`, and ends
+`it is not running, so delete it yourself if you want it gone`.
 The install itself worked: the new watchdog is installed and running.
-The old copy is harmless, because it is not running. If you recognise
-the path, delete it yourself with `sudo rm` and the path from the line.
-If you are not sure, [open an issue](https://github.com/dsifry/fseventsd-watchdog/issues)
-and paste the line.
+The old copy is harmless, because it is not running. What to do
+depends on the reason in the line:
+
+- `a folder above it can be changed by users other than root`:
+  leave it in place. Another user could swap that folder, so deleting
+  the path as root could delete something else. If you want it gone,
+  [open an issue](https://github.com/dsifry/fseventsd-watchdog/issues) and paste the line.
+- `it is not a plain file`, or `could not remove`: If you recognise the
+  path, you can delete it yourself with `sudo rm` and the path from the
+  line. If you are not sure, open an issue and paste the line.
 
 ### If a folder is not safe
 

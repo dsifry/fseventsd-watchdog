@@ -2709,7 +2709,6 @@ fn readme_covers_the_required_items() {
         "## Build from source",
         "## Signed and notarized releases",
         "pkgutil --check-signature",
-        "TEAM-ID-PLACEHOLDER",
         // A failed install, for the package and for the script.
         "## If the install fails",
         "Show All Logs",
@@ -2781,15 +2780,70 @@ fn readme_covers_the_required_items() {
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }
+    // Checked per paragraph, so rewrapping cannot break it.
     let old_mentions: Vec<&str> = readme
-        .lines()
-        .filter(|line| line.contains("/usr/local"))
+        .split("\n\n")
+        .filter(|para| para.contains("/usr/local"))
         .collect();
-    // The source upgrade, the package update and the uninstaller.
-    assert_eq!(old_mentions.len(), 3, "{old_mentions:?}");
-    for line in old_mentions {
-        assert!(line.contains("removes"), "{line}");
+    assert!(!old_mentions.is_empty());
+    for para in old_mentions {
+        assert!(para.contains("removes"), "{para}");
     }
+
+    // The Team ID: the placeholder until C7 fills it, then a real one,
+    // the same in every slot.
+    let mut ids = Vec::new();
+    for (before, after) in [
+        ("Team ID `", "`"),
+        ("Developer ID Installer: ", ")"),
+        ("If the Team ID in brackets is not `", "`"),
+    ] {
+        let mut rest = readme.as_str();
+        while let Some(at) = rest.find(before) {
+            rest = &rest[at + before.len()..];
+            let slot = &rest[..rest.find(after).expect("slot end")];
+            // The signer line holds "NAME (TEAM ID": keep the bracket part.
+            let slot = slot.rsplit('(').next().expect("slot");
+            ids.push(slot.to_string());
+        }
+    }
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    for id in &ids {
+        assert!(
+            id == "TEAM-ID-PLACEHOLDER" || is_team_id(id),
+            "README Team ID slot: {id}"
+        );
+    }
+    assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+
+    // The old-copy guidance: each reason quoted from common.sh, and
+    // never `sudo rm` for an old copy under a folder others can change.
+    let common = read("pkg/lib/common.sh");
+    let unsafe_reason = "a folder above it can be changed by users other than root";
+    for reason in [unsafe_reason, "it is not a plain file", "could not remove"] {
+        assert!(common.contains(reason), "the scripts say: {reason}");
+        assert!(readme.contains(reason), "README quotes: {reason}");
+    }
+    let at = readme
+        .find(&format!("- `{unsafe_reason}`"))
+        .expect("a bullet for it");
+    let rest = &readme[at + 2..];
+    let bullet = &rest[..rest
+        .find("\n- ")
+        .into_iter()
+        .chain(rest.find("\n\n"))
+        .min()
+        .expect("end")];
+    assert!(!bullet.contains("sudo rm"), "{bullet}");
+    assert!(bullet.contains("leave it in place"), "{bullet}");
+    assert!(bullet.contains("open an issue"), "{bullet}");
+}
+
+/// A real Team ID: ten capital letters and digits.
+fn is_team_id(s: &str) -> bool {
+    s.len() == 10
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 // ---- Is the job loaded? Three answers, not two ------------------------

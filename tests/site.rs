@@ -231,6 +231,45 @@ const INSTALL_REFUSAL: &str = "it is not safe to install there";
 const UNINSTALL_REFUSAL: &str = "nothing was stopped or removed";
 /// How every "old copy left in place" line in pkg/lib/common.sh ends.
 const OLD_COPY_LEFT: &str = "it is not running, so delete it yourself if you want it gone";
+/// The reason in an "old copy left in place" line when a folder above
+/// the old copy is not root-only: deleting it as root is not safe then.
+const OLD_COPY_UNSAFE: &str = "a folder above it can be changed by users other than root";
+/// The other two reasons, where deleting a recognised path is fine.
+const OLD_COPY_OTHERS: &[&str] = &["it is not a plain file", "could not remove"];
+
+#[test]
+fn old_copy_guidance() {
+    let html = page();
+    let common = text(&root().join("pkg/lib/common.sh"));
+    let failed = section(&html, "install-failed");
+    let at = failed
+        .find("<h3 id=\"old-copy\"")
+        .expect("an old-copy part inside #install-failed");
+    let end = failed[at..]
+        .find("<h3 id=\"unsafe-folder\"")
+        .expect("then unsafe-folder");
+    let part = &failed[at..at + end];
+    for reason in std::iter::once(&OLD_COPY_UNSAFE).chain(OLD_COPY_OTHERS) {
+        assert!(common.contains(reason), "the scripts say: {reason}");
+        assert!(part.contains(reason), "the page quotes: {reason}");
+    }
+    // Each reason is its own list item; the unsafe-folder one never
+    // suggests `sudo rm` (another user could swap a folder above it).
+    let items: Vec<&str> = part.split("<li>").skip(1).collect();
+    let unsafe_item = items
+        .iter()
+        .find(|i| i.contains(OLD_COPY_UNSAFE))
+        .expect("an item for the unsafe-folder reason");
+    assert!(!unsafe_item.contains("sudo rm"), "{unsafe_item}");
+    assert!(unsafe_item.contains("leave it in place"));
+    assert!(unsafe_item.contains("open an issue"));
+    let other = items
+        .iter()
+        .find(|i| OLD_COPY_OTHERS.iter().all(|r| i.contains(r)))
+        .expect("an item for the other reasons");
+    assert!(other.contains("sudo rm"));
+    assert!(other.contains("If you recognise the path"));
+}
 
 /// The folder-check refusals in `pkg/lib/common.sh`, as the page quotes
 /// them, with the command that restores macOS's default for each.
