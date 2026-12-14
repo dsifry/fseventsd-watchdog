@@ -246,6 +246,7 @@ Development patterns and standards are documented in `guides/`:
 
 - Where the plan's wording and a Confirmed decision in the spec (`docs/superpowers/specs/*-design.md`, Confirmed section) disagree, the Confirmed decision governs. (A plan paraphrase contradicted C7 in WU-9 and cost a review round.)
 - Before narrowing an allow-list or contract in shared code, search the plan for every later consumer. (Narrowing `assemble.sh`'s accepted last lines in PR A dropped `main "$3"`, which PR B needs; per-task reviews could not see it.)
+- A claim about what a stock Mac or one of our own scripts does that comes from a reviewer is verified (a read-only command, or the script's code) before it goes into user-facing text. (A reviewer's guess that macOS ships a deny ACL on `/Library` reached the README until a read-only `ls -led` showed none.)
 - Claims in docs about outside vendors' processes (Apple certificates, GitHub settings, plan limits) are fact-checked against the official docs by the task reviewer before merge. (`docs/RELEASING.md` was written from memory and had three wrong Apple facts: certificate lifetime, how to revoke, and which certificate authority to pick.)
 
 ## Notes
