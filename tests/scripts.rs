@@ -2705,7 +2705,9 @@ fn readme_covers_the_required_items() {
         // route, each with its own trust note.
         "## Install",
         "releases/latest/download/fseventsd-watchdog.pkg",
-        "first signed release coming soon",
+        "Download the installer",
+        "Background Items Added",
+        "David Sifry",
         "## Build from source",
         "## Signed and notarized releases",
         "pkgutil --check-signature",
@@ -2777,6 +2779,8 @@ fn readme_covers_the_required_items() {
         "says a folder is not safe",
         "without saying so",
         "other than what `cargo` needs",
+        "coming soon",
+        "PLACEHOLDER",
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }
