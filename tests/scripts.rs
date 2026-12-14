@@ -2817,26 +2817,44 @@ fn readme_covers_the_required_items() {
     assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
 
     // The old-copy guidance: each reason quoted from common.sh, and
-    // never `sudo rm` for an old copy under a folder others can change.
+    // `sudo rm` only with "could not remove" (the one reason printed
+    // after the folders above passed the check), never with the others.
     let common = read("pkg/lib/common.sh");
-    let unsafe_reason = "a folder above it can be changed by users other than root";
-    for reason in [unsafe_reason, "it is not a plain file", "could not remove"] {
+    let unsafe_reasons = [
+        "a folder above it can be changed by users other than root",
+        "it is not a plain file",
+    ];
+    let safe_reason = "could not remove";
+    for reason in unsafe_reasons.iter().chain([&safe_reason]) {
         assert!(common.contains(reason), "the scripts say: {reason}");
         assert!(readme.contains(reason), "README quotes: {reason}");
     }
     let at = readme
-        .find(&format!("- `{unsafe_reason}`"))
-        .expect("a bullet for it");
-    let rest = &readme[at + 2..];
-    let bullet = &rest[..rest
-        .find("\n- ")
-        .into_iter()
-        .chain(rest.find("\n\n"))
-        .min()
-        .expect("end")];
-    assert!(!bullet.contains("sudo rm"), "{bullet}");
-    assert!(bullet.contains("leave it in place"), "{bullet}");
-    assert!(bullet.contains("open an issue"), "{bullet}");
+        .find("### If it says an old copy was left in place")
+        .expect("an old-copy part");
+    let end = readme[at..]
+        .find("### If a folder is not safe")
+        .expect("then the unsafe-folder part");
+    let part = &readme[at..at + end];
+    let mut bullets = part.split("\n- ");
+    assert!(!bullets.next().expect("intro").contains("sudo rm"));
+    let bullets: Vec<&str> = bullets.collect();
+    for bullet in &bullets {
+        if unsafe_reasons.iter().any(|r| bullet.contains(r)) {
+            assert!(!bullet.contains("sudo rm"), "{bullet}");
+            assert!(bullet.contains("leave it in place"), "{bullet}");
+            assert!(bullet.contains("open an issue"), "{bullet}");
+        }
+        if bullet.contains("sudo rm") {
+            assert!(bullet.contains(safe_reason), "{bullet}");
+            assert!(bullet.contains("If you recognise the path"), "{bullet}");
+        }
+    }
+    assert!(
+        bullets
+            .iter()
+            .any(|b| b.contains(safe_reason) && b.contains("sudo rm"))
+    );
 }
 
 /// A real Team ID: ten capital letters and digits.

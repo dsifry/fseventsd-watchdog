@@ -311,13 +311,14 @@ The install itself worked: the new watchdog is installed and running.
 The old copy is harmless, because it is not running. What to do
 depends on the reason in the line:
 
-- `a folder above it can be changed by users other than root`:
-  leave it in place. Another user could swap that folder, so deleting
-  the path as root could delete something else. If you want it gone,
+- `a folder above it can be changed by users other than root`, or
+  `it is not a plain file`: leave it in place. Another user may be able
+  to swap a folder above it, so deleting the path as root could delete
+  something else. If you want it gone,
   [open an issue](https://github.com/dsifry/fseventsd-watchdog/issues) and paste the line.
-- `it is not a plain file`, or `could not remove`: If you recognise the
-  path, you can delete it yourself with `sudo rm` and the path from the
-  line. If you are not sure, open an issue and paste the line.
+- `could not remove`: If you recognise the path, you can delete it
+  yourself with `sudo rm` and the path from the line. If you are not
+  sure, open an issue and paste the line.
 
 ### If a folder is not safe
 
