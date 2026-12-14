@@ -791,3 +791,74 @@ fn build_pkg_is_strict_and_never_signs_the_binary_or_installs() {
 fn build_pkg_passes_shellcheck() {
     support::shellcheck(&[BUILD_PKG]);
 }
+
+/// CSS rules `(selector, body)` in `css`, flattening one media block.
+fn css_rules(css: &str) -> Vec<(String, String)> {
+    css.replace("}}", "}")
+        .split('}')
+        .filter_map(|rule| rule.rsplit_once('{'))
+        .map(|(sel, body)| (sel.trim().to_string(), body.to_string()))
+        .collect()
+}
+
+/// The `#rrggbb` value of CSS property `name` in `body`.
+fn css_colour(body: &str, name: &str) -> Option<[f64; 3]> {
+    let decl = body
+        .split(';')
+        .map(str::trim)
+        .find_map(|d| d.strip_prefix(name)?.strip_prefix(':'))?;
+    let v = u32::from_str_radix(decl.trim().strip_prefix('#')?, 16).ok()?;
+    Some([(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff].map(|c| f64::from(c) / 255.0))
+}
+
+fn contrast(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let lum = |rgb: [f64; 3]| {
+        let l = rgb.map(|c| {
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Installer draws pane text white in dark mode, so any box with its own
+/// background must also set its own text colour, in light and dark.
+#[test]
+fn pane_boxes_are_readable_in_light_and_dark_mode() {
+    for path in PANES {
+        let html = read(path);
+        let style = html
+            .split_once("<style>")
+            .and_then(|(_, s)| s.split_once("</style>"))
+            .unwrap_or_else(|| panic!("{path}: no style"))
+            .0;
+        let (light, dark) = style
+            .split_once("@media (prefers-color-scheme:dark){")
+            .unwrap_or_else(|| panic!("{path}: no dark-mode media query"));
+        for (sel, body) in css_rules(light) {
+            if body.contains("background") {
+                assert!(
+                    css_colour(&body, "color").is_some(),
+                    "{path}: {sel} sets a background but no color"
+                );
+            }
+        }
+        for (scheme, css) in [("light", light), ("dark", dark)] {
+            let body = css_rules(css)
+                .into_iter()
+                .find(|(sel, _)| sel == "pre")
+                .unwrap_or_else(|| panic!("{path}: no {scheme} pre rule"))
+                .1;
+            let bg =
+                css_colour(&body, "background").unwrap_or_else(|| panic!("{path} {scheme} bg"));
+            let fg = css_colour(&body, "color").unwrap_or_else(|| panic!("{path} {scheme} fg"));
+            let ratio = contrast(fg, bg);
+            assert!(ratio >= 4.5, "{path}: {scheme} pre is {ratio:.2}:1");
+        }
+    }
+}
