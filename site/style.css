@@ -1,0 +1,282 @@
+/* fseventsd-watchdog project page. No web fonts, no images, no scripts.
+   The palette borrows Activity Monitor's memory-pressure colours: a red
+   for the leak, a green for the healthy state. Every text colour below
+   is checked for at least 4.5:1 contrast in tests/site.rs. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #f2f5f3;
+  --panel: #ffffff;
+  --ink: #16211c;
+  --muted: #4b5a53;
+  --link: #0a5a87;
+  --code-bg: #e3e9e5;
+  --rule: #c9d3ce;
+  --button-bg: #17663f;
+  --button-ink: #ffffff;
+  --leak: #a3231b;
+  --calm: #17663f;
+  --focus: #0a5a87;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1513;
+    --panel: #17201c;
+    --ink: #e3ebe7;
+    --muted: #a3b2ab;
+    --link: #82c6ef;
+    --code-bg: #1e2924;
+    --rule: #2e3b35;
+    --button-bg: #63cf93;
+    --button-ink: #08180f;
+    --leak: #ff8f85;
+    --calm: #6fd69c;
+    --focus: #82c6ef;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+  font-size: 1.0625rem;
+  line-height: 1.55;
+}
+
+.masthead,
+main,
+.colophon {
+  max-width: 42rem;
+  margin: 0 auto;
+  padding: 0 1.25rem;
+}
+
+/* Type scale: 1.0625rem body, h3 1.125rem, h2 1.5rem, h1 2.75rem. */
+h1 {
+  margin: 0;
+  padding-top: 3.5rem;
+  font-size: clamp(2.1rem, 7vw, 2.75rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  line-height: 1.05;
+}
+
+.tagline {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 1.125rem;
+}
+
+h2 {
+  margin: 3.25rem 0 0.75rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--rule);
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.2;
+}
+
+.lead h2 {
+  margin-top: 2rem;
+}
+
+h3 {
+  margin: 1.75rem 0 0.35rem;
+  font-size: 1.125rem;
+  font-weight: 650;
+}
+
+p,
+ul,
+ol {
+  margin: 0 0 0.9rem;
+}
+
+ul,
+ol {
+  padding-left: 1.4rem;
+}
+
+li {
+  margin-bottom: 0.35rem;
+}
+
+a {
+  color: var(--link);
+  text-underline-offset: 0.15em;
+}
+
+a:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+code {
+  font-family: ui-monospace, "SF Mono", Menlo, Monaco, monospace;
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+pre {
+  margin: 0 0 1rem;
+  padding: 0.8rem 1rem;
+  background: var(--code-bg);
+  color: var(--ink);
+  border-radius: 6px;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+
+pre code {
+  font-size: 0.85rem;
+  overflow-wrap: normal;
+}
+
+pre.output {
+  background: var(--panel);
+  border: 1px solid var(--rule);
+}
+
+/* The memory gauge: the one picture on the page. Without CSS it reads
+   as two labelled amounts. */
+.gauge {
+  margin: 1.75rem 0;
+  padding: 1.1rem 1.2rem 1.2rem;
+  background: var(--panel);
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+
+.gauge figcaption {
+  margin-bottom: 0.9rem;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+.gauge dl {
+  margin: 0;
+}
+
+.gauge-row {
+  display: grid;
+  grid-template-columns: 8.5rem 1fr;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.gauge-row + .gauge-row {
+  margin-top: 0.7rem;
+}
+
+.gauge dt {
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+.gauge dd {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin: 0;
+}
+
+.gauge .bar {
+  display: block;
+  height: 1.4rem;
+  border-radius: 3px;
+}
+
+.gauge .amount {
+  flex: none;
+  font-weight: 750;
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge .leak .bar {
+  flex: 1;
+  background: var(--leak);
+}
+
+.gauge .leak .amount {
+  color: var(--leak);
+  font-size: 1.5rem;
+  letter-spacing: -0.02em;
+}
+
+.gauge .calm .bar {
+  width: 3px;
+  background: var(--calm);
+}
+
+.gauge .calm .amount {
+  color: var(--calm);
+}
+
+.cta {
+  margin: 1.5rem 0 0.6rem;
+}
+
+a.download {
+  display: inline-block;
+  padding: 0.85rem 1.4rem;
+  background: var(--button-bg);
+  color: var(--button-ink);
+  border-radius: 8px;
+  font-size: 1.0625rem;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+a.download:hover {
+  text-decoration: underline;
+}
+
+a.download:focus-visible {
+  outline-offset: 3px;
+}
+
+.facts {
+  margin-bottom: 0.4rem;
+  color: var(--muted);
+}
+
+.facts-links {
+  padding-left: 0;
+  list-style: none;
+}
+
+.colophon {
+  margin-top: 4rem;
+  padding-top: 1.5rem;
+  padding-bottom: 3rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+@media (max-width: 30rem) {
+  .gauge-row {
+    grid-template-columns: 1fr;
+    gap: 0.25rem;
+  }
+}
+
+@media print {
+  a.download {
+    border: 1px solid currentColor;
+  }
+}

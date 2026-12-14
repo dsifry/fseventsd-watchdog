@@ -2701,6 +2701,51 @@ fn readme_covers_the_required_items() {
         // The binary's folder, created if missing.
         "/Library/PrivilegedHelperTools",
         "mode 1755",
+        // Install and trust: the package route first, then the source
+        // route, each with its own trust note.
+        "## Install",
+        "releases/latest/download/fseventsd-watchdog.pkg",
+        "first signed release coming soon",
+        "## Build from source",
+        "## Signed and notarized releases",
+        "pkgutil --check-signature",
+        // A failed install, for the package and for the script.
+        "## If the install fails",
+        "Show All Logs",
+        "fseventsd-watchdog:",
+        "ERROR:",
+        // A folder that is not safe: the three refusals and their fixes,
+        // removing only the access-control entry that allows.
+        "is not owned by root",
+        "sudo chown root:wheel FOLDER",
+        "is writable by its group or by everyone",
+        "sudo chmod go-w FOLDER",
+        "has an access-control entry that allows other users in",
+        "ls -led FOLDER",
+        "sudo chmod -a# N FOLDER",
+        "normally have no extra rules",
+        "Do not remove rules that say `deny`",
+        "open an issue",
+        // The cues for a folder refusal quote how the refusals end.
+        "it is not safe to install there",
+        "refusing to install",
+        "nothing was stopped or removed",
+        // An old copy left in place after a successful install.
+        "it is not running, so delete it yourself if you want it gone",
+        "The install itself worked",
+        // shasum: only the exact OK line means the file was checked.
+        "anything else means your file was not checked",
+        // A rustup build first downloads the pinned toolchain.
+        "rust-toolchain.toml",
+        "1.100.1",
+        // Updating and uninstall.
+        "## Updating",
+        "--version",
+        "releases.atom",
+        "## Uninstall",
+        "Uninstall-fseventsd-watchdog.pkg",
+        // Licence.
+        "GPL-3.0-or-later",
     ] {
         assert!(readme.contains(needle), "README must mention `{needle}`");
     }
@@ -2723,17 +2768,100 @@ fn readme_covers_the_required_items() {
     for gone in [
         "/usr/local/libexec/fseventsd-watchdog --check",
         "If `/usr/local`",
+        // Removes every access-control entry, also any `deny` entry.
+        "chmod -N",
+        // An unverified claim about stock entries on these folders.
+        "deny delete",
+        // Cues that uninstall refusals never match, and claims that
+        // are no longer true.
+        "says a folder is not safe",
+        "without saying so",
+        "other than what `cargo` needs",
     ] {
         assert!(!readme.contains(gone), "README still has `{gone}`");
     }
+    // Checked per paragraph, so rewrapping cannot break it.
     let old_mentions: Vec<&str> = readme
-        .lines()
-        .filter(|line| line.contains("/usr/local"))
+        .split("\n\n")
+        .filter(|para| para.contains("/usr/local"))
         .collect();
-    assert_eq!(old_mentions.len(), 2, "{old_mentions:?}");
-    for line in old_mentions {
-        assert!(line.contains("removes"), "{line}");
+    assert!(!old_mentions.is_empty());
+    for para in old_mentions {
+        assert!(para.contains("removes"), "{para}");
     }
+
+    // The Team ID: the placeholder until C7 fills it, then a real one,
+    // the same in every slot.
+    let mut ids = Vec::new();
+    for (before, after) in [
+        ("Team ID `", "`"),
+        ("Developer ID Installer: ", ")"),
+        ("If the Team ID in brackets is not `", "`"),
+    ] {
+        let mut rest = readme.as_str();
+        while let Some(at) = rest.find(before) {
+            rest = &rest[at + before.len()..];
+            let slot = &rest[..rest.find(after).expect("slot end")];
+            // The signer line holds "NAME (TEAM ID": keep the bracket part.
+            let slot = slot.rsplit('(').next().expect("slot");
+            ids.push(slot.to_string());
+        }
+    }
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    for id in &ids {
+        assert!(
+            id == "TEAM-ID-PLACEHOLDER" || is_team_id(id),
+            "README Team ID slot: {id}"
+        );
+    }
+    assert!(ids.iter().all(|id| id == &ids[0]), "{ids:?}");
+
+    // The old-copy guidance: each reason quoted from common.sh, and
+    // `sudo rm` only with "could not remove" (the one reason printed
+    // after the folders above passed the check), never with the others.
+    let common = read("pkg/lib/common.sh");
+    let unsafe_reasons = [
+        "a folder above it can be changed by users other than root",
+        "it is not a plain file",
+    ];
+    let safe_reason = "could not remove";
+    for reason in unsafe_reasons.iter().chain([&safe_reason]) {
+        assert!(common.contains(reason), "the scripts say: {reason}");
+        assert!(readme.contains(reason), "README quotes: {reason}");
+    }
+    let at = readme
+        .find("### If it says an old copy was left in place")
+        .expect("an old-copy part");
+    let end = readme[at..]
+        .find("### If a folder is not safe")
+        .expect("then the unsafe-folder part");
+    let part = &readme[at..at + end];
+    let mut bullets = part.split("\n- ");
+    assert!(!bullets.next().expect("intro").contains("sudo rm"));
+    let bullets: Vec<&str> = bullets.collect();
+    for bullet in &bullets {
+        if unsafe_reasons.iter().any(|r| bullet.contains(r)) {
+            assert!(!bullet.contains("sudo rm"), "{bullet}");
+            assert!(bullet.contains("leave it in place"), "{bullet}");
+            assert!(bullet.contains("open an issue"), "{bullet}");
+        }
+        if bullet.contains("sudo rm") {
+            assert!(bullet.contains(safe_reason), "{bullet}");
+            assert!(bullet.contains("If you recognise the path"), "{bullet}");
+        }
+    }
+    assert!(
+        bullets
+            .iter()
+            .any(|b| b.contains(safe_reason) && b.contains("sudo rm"))
+    );
+}
+
+/// A real Team ID: ten capital letters and digits.
+fn is_team_id(s: &str) -> bool {
+    s.len() == 10
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 // ---- Is the job loaded? Three answers, not two ------------------------
